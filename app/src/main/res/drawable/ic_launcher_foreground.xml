@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 自适应图标前景：三根胶囊，宽 8、间距 6，垂直中心对齐 y=54；
+         左高 28 (40..68)、中高 44 (32..76)、右高 18 (45..63)；
+         x 方向 36..44 / 50..58 / 64..72 → 整体 36..72，中心 54，水平居中 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="
+            M36,44 a4,4 0 0 1 4,-4 a4,4 0 0 1 4,4 v20 a4,4 0 0 1 -4,4 a4,4 0 0 1 -4,-4 z
+            M50,36 a4,4 0 0 1 4,-4 a4,4 0 0 1 4,4 v36 a4,4 0 0 1 -4,4 a4,4 0 0 1 -4,-4 z
+            M64,49 a4,4 0 0 1 4,-4 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 a4,4 0 0 1 -4,-4 z" />
+</vector>

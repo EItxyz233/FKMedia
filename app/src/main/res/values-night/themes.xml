@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 深色窗口背景 = COUI dark backgroundWithCard 0xFF000000 -->
+    <style name="Theme.FKMedia" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF000000</item>
+        <!-- 启动画面（Android 12+ SplashScreen）：深色底，图标自带圆角蓝底，不再套白色方块 -->
+        <item name="android:windowSplashScreenBackground">#FF000000</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">#00000000</item>
+    </style>
+</resources>

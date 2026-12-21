@@ -1,0 +1,58 @@
+package fkmedia.coloros;
+
+import android.content.Context;
+import android.provider.Settings;
+
+/**
+ * 配置：存在 Settings.Secure 的键里（各进程都能读，不依赖 SharedPreferences 的跨进程问题）。
+ * GUI（Compose 设置页）修改；hook 需要时读一次（廉价：只读 settings，无常驻监听）。
+ *
+ * 键：
+ *   fkmedia_enable       总开关（默认 1）
+ *   fkmedia_ctrl_center  控制中心唤醒（默认 1）
+ *   fkmedia_xiaobu       小布助手（默认 1）
+ *   fkmedia_debug        调试日志：详细日志（默认 0）
+ */
+public final class Config {
+    public static final String K_ENABLE = "fkmedia_enable";
+    public static final String K_CTRL_CENTER = "fkmedia_ctrl_center";
+    public static final String K_XIAOBU = "fkmedia_xiaobu";
+    public static final String K_DEBUG = "fkmedia_debug";
+
+    private Config() {}
+
+    public static boolean getBool(Context ctx, String key, boolean def) {
+        try {
+            int v = Settings.Secure.getInt(ctx.getContentResolver(), key, def ? 1 : 0);
+            return v != 0;
+        } catch (Throwable t) {
+            return def;
+        }
+    }
+
+    public static boolean putBool(Context ctx, String key, boolean v) {
+        try {
+            Settings.Secure.putInt(ctx.getContentResolver(), key, v ? 1 : 0);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 总开关（没设过 → 开） */
+    public static boolean enabled(Context ctx) {
+        return getBool(ctx, K_ENABLE, true);
+    }
+
+    public static boolean ctrlCenter(Context ctx) {
+        return enabled(ctx) && getBool(ctx, K_CTRL_CENTER, true);
+    }
+
+    public static boolean xiaobu(Context ctx) {
+        return enabled(ctx) && getBool(ctx, K_XIAOBU, true);
+    }
+
+    public static boolean debug(Context ctx) {
+        return getBool(ctx, K_DEBUG, false);
+    }
+}
