@@ -62,6 +62,8 @@ final class XiaobuHook {
                         Object mgrObj = chain.getThisObject();
                         boolean ok = orig != null && b != null
                                 && Boolean.TRUE.equals(b.invoke(mgrObj, orig));
+                        Logs.i(TAG, "m(): orig=" + (orig == null ? "null" : orig.getClass().getName())
+                                + " ok=" + ok);
                         // 原生控制器可用 → 走原生
                         if (ok) {
                             return orig;
@@ -192,7 +194,7 @@ final class XiaobuHook {
         private boolean act(String cmd) {
             if (ctx == null || !XposedEntry.enabled(ctx)) return false;
             Transport.ctrl(ctx, cmd);
-            Logs.d(TAG, "xiaobu(proxy) -> " + cmd);
+            Logs.i(TAG, "xiaobu(proxy) -> " + cmd);
             // 和原生控制器一致：动作后发一条成功回复（否则界面会停在“正在执行中”）
             try {
                 Class<?> helper = Class.forName(HELPER, false, cl);

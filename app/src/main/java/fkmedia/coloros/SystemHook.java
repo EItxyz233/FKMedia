@@ -220,15 +220,18 @@ final class SystemHook {
     }
 
 
-    /** CTRL 广播只接受目标播放器、小布或系统发出的（避免第三方 App 伪造控制媒体）。 */
+    /**
+     * CTRL 广播的发送方校验：能拿到发送包名时，只接受目标播放器 / 小布；
+     * 拿不到发送方信息（system context 注册的接收器可能拿不到）时放行，保持兼容。
+     */
     private static boolean isTrustedSender(android.content.BroadcastReceiver recv) {
         try {
-            String pkg = null;
-            if (android.os.Build.VERSION.SDK_INT >= 34) pkg = recv.getSentFromPackage();
-            if (pkg == null) return false;
+            if (android.os.Build.VERSION.SDK_INT < 34) return true;
+            String pkg = recv.getSentFromPackage();
+            if (pkg == null) return true;
             return Transport.PKG.equals(pkg) || XposedEntry.XIAOBU.equals(pkg);
         } catch (Throwable t) {
-            return false;
+            return true;
         }
     }
 
