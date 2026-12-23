@@ -52,36 +52,6 @@ adb shell pm grant FKMedia.coloros android.permission.WRITE_SECURE_SETTINGS
 已知限制：桌面「音乐聚合卡」小组件只在设备上装有白名单音乐 App（QQ/网易云/酷狗/酷我/音乐）时才会出现，
 这个判定不在负一屏进程里（模块的作用域够不到），所以删掉这些 App 后小组件会消失。
 
-## 更新日志
-
-### 1.4.0（versionCode 5）
-
-新增
-
-- 负一屏「超音乐」卡片支持 FKMedia 音源（音源列表、切源、图标）。
-- 卡片按钮：上一首 / 下一首 / 暂停-播放 / 爱心（MeiloX 自定义动作「喜欢这首歌」）。
-- 卡片显示当前歌曲标题、歌手、进度条（`SongTime` 数据事件）并跟随播放状态刷新。
-- 卡片封面：本地 127.0.0.1 封面服务提供 JPEG，原厂 OkHttp 下载 + 缓存 + 高斯模糊背景。
-- 播放状态变化即时推送（`MediaController.Callback`），切歌/暂停不用再等轮询。
-- 无会话时滑进负一屏会「安静唤醒」播放器进程建会话（不自动播放）；点按钮可正常唤醒起播。
-- 负一屏作用域 `com.coloros.assistantscreen`。
-
-修复
-
-- 暂停时滑进负一屏会自动把音乐播起来（`REQ_INFO` 的唤醒改为安静唤醒，只在点按钮时起播）。
-- 误触/暂停被补播：`player K(false)` 后停止补播（`reapplyPlay` 检测到用户动作立即停手）。
-- 控制中心默认唤醒优先 MeiloX（历史列表把 MeiloX 移到首位）。
-- 负一屏切换音源时，选了其他音源会被强行切回 FKMedia（`getActiveMusicSource` 只在选中 FKMedia 时接管）。
-- 负一屏在切换音源后不刷新数据（`setSelectedMusicSource` 后主动拉一次播放信息；INFO 接收器常驻注册）。
-- 事件分发跨 ClassLoader 调不通（改用反射 `invoke`）；事件码参数传错导致 UI 不更新。
-- 热重载后 CTRL 接收器/服务实例丢失导致无响应（install 后延迟初始化 + 单例 `getInstance`）。
-- 封面换歌后不刷新（封面文件按 URL 的 md5 区分）。
-
-已知问题
-
-- 桌面「音乐聚合卡」小组件依赖白名单音乐 App 是否安装，卸载后卡片会消失。
-- 负一屏「超音乐」的歌曲列表（歌单）不显示（MeiloX 不提供歌单数据）。
-
 ## 构建
 
 ```sh
@@ -90,22 +60,6 @@ adb shell pm grant FKMedia.coloros android.permission.WRITE_SECURE_SETTINGS
 
 - 需要 JDK 21、Android SDK（compileSdk 37）。
 - 依赖 COUI 2.3.0（`io.github.suqi8.coui.kmp:*`）与 `androidx.activity:activity-compose:1.13.0`。
-
-### 签名
-
-Release 包会读取仓库根目录的 `keystore.properties`（**不入库**，`keystore/` 与 `keystore.properties` 都已在 `.gitignore`）：
-
-```properties
-storeFile=keystore/fkmedia.keystore
-storePassword=<store 密码>
-keyAlias=hwh
-keyPassword=<key 密码>
-```
-
-- 没有这个文件时（例如别人克隆仓库 / CI），release 仍会构建，只是输出未签名的包。
-- 签名用的 keystore（`keystore/fkmedia.keystore`）与密码属于作者私钥，**不随仓库公开**，请自行保管；
-  证书指纹（SHA-256）：`E2:FD:90:D1:B7:14:63:C0:12:A0:E0:DA:66:01:0E:78:40:76:B3:53:64:CF:76:18:64:60:C2:65:5D:B9:D3:18`。
-- 发布版 APK 已用该密钥签名，可直接覆盖安装旧版本。
 
 ## 配置项（Settings.Secure）
 
