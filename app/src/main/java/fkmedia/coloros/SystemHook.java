@@ -62,12 +62,96 @@ final class SystemHook {
             hookWhiteList(mod, svc);
             hookHistoryList(mod, svc);
             hookStartMediaApp(mod, svc);
+            hookPlaybackCommand(mod, svc);
             hookOplusAppStartup(mod);
+            hookMediaPermission(mod, sysCl);
             Logs.i(TAG, "system hooks installed on " + svc.getName()
                     + " (" + handles.size() + ")");
+            scheduleLateInit(svc);
         } catch (Throwable t) {
             Logs.e(TAG, "system hook failed: " + t);
         }
+    }
+
+    /**
+     * 热重载（安装新版）后，system_server 里原有的 hook 状态被清掉（uninstall），
+     * 但新 hook 要等到有方法被调到才会 catchSvc → ensureCtrlReceiver。
+     * 如果那段时间没有播放活动，CTRL 接收器就一直没注册（REQ_INFO 没人回 → 负一屏拿不到数据）。
+     * 这里在 install 后延迟初始化：直接找到 service 实例 + 注册 receiver。
+     */
+    private static void scheduleLateInit(final Class<?> svcClass) {
+        try {
+            android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+            h.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (svcInstance == null) svcInstance = findServiceInstance(svcClass);
+                        ensureCtrlReceiver();
+                        Logs.d(TAG, "late init: svc=" + (svcInstance != null)
+                                + " ctrlRecv=" + (ctrlRecv != null));
+                    } catch (Throwable t) {
+                        Logs.w(TAG, "late init failed: " + t);
+                    }
+                }
+            }, 1500);
+        } catch (Throwable t) {
+            Logs.w(TAG, "scheduleLateInit failed: " + t);
+        }
+    }
+
+    /**
+     * 找 OplusMediaControlService 实例。
+     * 它不在 ServiceManager 里，也不在 ActivityThread.mServices 里：
+     * 由 OplusSystemServerEx 创建并通过静态单例 sInstance 持有（getInstance(Context) 可取）。
+     */
+    private static Object findServiceInstance(Class<?> svcClass) {
+        try {
+            for (Field f : svcClass.getDeclaredFields()) {
+                if (f.getType() == svcClass) {
+                    f.setAccessible(true);
+                    Object v = f.get(null);
+                    if (v != null) return v;
+                }
+            }
+            // 单例还没建：调 getInstance(Context)（OplusSystemServerEx 也是这么拿的）
+            Context ctx = systemContext();
+            if (ctx != null) {
+                Method gi = svcClass.getDeclaredMethod("getInstance", Context.class);
+                gi.setAccessible(true);
+                Object v = gi.invoke(null, ctx);
+                if (v != null) return v;
+            }
+        } catch (Throwable t) {
+            Logs.d(TAG, "findServiceInstance(singleton) failed: " + t);
+        }
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object th = at.getMethod("currentActivityThread").invoke(null);
+            if (th == null) return null;
+            for (Field f : at.getDeclaredFields()) {
+                if (!f.getName().contains("mServices")) continue;
+                f.setAccessible(true);
+                Object v = f.get(th);
+                if (v instanceof java.util.Map) {
+                    for (Object o : ((java.util.Map<?, ?>) v).values()) {
+                        if (o == null) continue;
+                        if (svcClass.isInstance(o)) return o;
+                        // mServices 的值可能是服务本身，也可能是别的容器
+                        for (Field ff : o.getClass().getDeclaredFields()) {
+                            try {
+                                ff.setAccessible(true);
+                                Object x = ff.get(o);
+                                if (svcClass.isInstance(x)) return x;
+                            } catch (Throwable ignored) { }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Logs.d(TAG, "findServiceInstance failed: " + t);
+        }
+        return null;
     }
 
     static void uninstall() {
@@ -131,25 +215,68 @@ final class SystemHook {
             // 1) 目标播放器（playerId = hashCode 字符串，ColorOS 的约定）
             Object c = map.get(String.valueOf(Transport.PKG.hashCode()));
             if (c instanceof android.media.session.MediaController) {
-                return (android.media.session.MediaController) c;
+                android.media.session.MediaController mc = (android.media.session.MediaController) c;
+                ensureControllerCallback(mc);
+                return mc;
             }
-            // 2) 遍历：先找包名匹配的
-            android.media.session.MediaController playing = null;
+            // 2) 遍历：只找包名匹配的（不要 fallback 到别的播放器，
+            //    否则会误控到系统自带音乐）
             for (Object v : map.values()) {
                 if (!(v instanceof android.media.session.MediaController)) continue;
                 android.media.session.MediaController mc =
                         (android.media.session.MediaController) v;
-                if (Transport.PKG.equals(mc.getPackageName())) return mc;
-                try {
-                    android.media.session.PlaybackState ps = mc.getPlaybackState();
-                    if (ps != null && ps.getState() == android.media.session.PlaybackState.STATE_PLAYING) {
-                        playing = mc;
-                    }
-                } catch (Throwable ignored) { }
+                if (Transport.PKG.equals(mc.getPackageName())) {
+                    ensureControllerCallback(mc);
+                    return mc;
+                }
             }
-            return playing;
+            return null;
         } catch (Throwable ignored) { }
         return null;
+    }
+
+    /** 已注册回调的 controller（避免重复 register；换歌/换 controller 时重新注册）。 */
+    private static android.media.session.MediaController cbController;
+    private static android.media.session.MediaController.Callback cbObject;
+
+    /**
+     * 监听 MediaController 的元数据/播放状态变化 → 立刻推一条 INFO 给负一屏。
+     * 否则只有负一屏自己每 ~950ms 的 e() 来问才会更新（切歌要等几秒，还得重进负一屏）。
+     * 这是标准 MediaSession 的 push 通道，OPPO 音乐等原厂音源在进程内也是同样的事件驱动。
+     */
+    private static void ensureControllerCallback(final android.media.session.MediaController mc) {
+        try {
+            if (mc == null || mc == cbController) return;
+            android.media.session.MediaController old = cbController;
+            if (old != null && cbObject != null) {
+                try { old.unregisterCallback(cbObject); } catch (Throwable ignored) { }
+            }
+            android.media.session.MediaController.Callback cb =
+                    new android.media.session.MediaController.Callback() {
+                        @Override
+                        public void onPlaybackStateChanged(android.media.session.PlaybackState st) {
+                            pushInfoAsync();
+                        }
+                        @Override
+                        public void onMetadataChanged(android.media.MediaMetadata md) {
+                            pushInfoAsync();
+                        }
+                    };
+            mc.registerCallback(cb, new android.os.Handler(android.os.Looper.getMainLooper()));
+            cbController = mc;
+            cbObject = cb;
+            Logs.d(TAG, "controller callback registered -> " + mc.getPackageName());
+        } catch (Throwable t) {
+            Logs.d(TAG, "controller callback failed: " + t);
+        }
+    }
+
+    private static void pushInfoAsync() {
+        try {
+            Context c = systemContext();
+            if (c == null) return;
+            sendPlayInfo(c, -1);
+        } catch (Throwable ignored) { }
     }
 
     /** 没有 controller 时：拉起目标播放器的 service（ACTION_RESUME），它会恢复会话并起播。 */
@@ -183,8 +310,15 @@ final class SystemHook {
                         Logs.refresh(c);
                         if (!XposedEntry.enabled(c)) return;
                         if (!isTrustedSender(this)) return;
+                        if (intent != null && Transport.ACTION_REQ_INFO.equals(intent.getAction())) {
+                            sendPlayInfo(c, intent.getIntExtra(Transport.EXTRA_TAG, 0));
+                            return;
+                        }
                         String cmd = intent != null ? intent.getStringExtra(Transport.EXTRA_CMD) : null;
                         if (cmd == null) return;
+                        // 记下用户动作时间：播放器侧 reapplyPlay 会据此停手，
+                        // 避免「刚唤醒就点暂停」在 3 秒内被补回播放。
+                        Config.markAction(c);
                         android.media.session.MediaController mc = findController();
                         if (mc == null) {
                             // 没有 session（播放器可能已被杀）→ 走唤醒：拉起目标 service 让它恢复+起播
@@ -198,6 +332,37 @@ final class SystemHook {
                             case Transport.CMD_PAUSE: tc.pause(); break;
                             case Transport.CMD_NEXT: tc.skipToNext(); break;
                             case Transport.CMD_PREV: tc.skipToPrevious(); break;
+                            case Transport.CMD_TOGGLE: {
+                                int st = mc.getPlaybackState() == null ? 0 : mc.getPlaybackState().getState();
+                                if (st == android.media.session.PlaybackState.STATE_PLAYING) tc.pause();
+                                else tc.play();
+                                break;
+                            }
+                            case Transport.CMD_FAVOR: {
+                                android.media.session.PlaybackState ps = mc.getPlaybackState();
+                                if (ps == null) return;
+                                java.util.List<android.media.session.PlaybackState.CustomAction> acts =
+                                        ps.getCustomActions();
+                                if (acts != null) {
+                                    for (android.media.session.PlaybackState.CustomAction a : acts) {
+                                        String n = String.valueOf(a.getName());
+                                        String ac = String.valueOf(a.getAction());
+                                        boolean hit = n.contains("\u559c\u6b22") || n.contains("\u6536\u85cf")
+                                                || n.toLowerCase().contains("like")
+                                                || n.toLowerCase().contains("favor")
+                                                || ac.toLowerCase().contains("like")
+                                                || ac.toLowerCase().contains("favor");
+                                        Logs.d(TAG, "CTRL favor candidate name=" + n + " action=" + ac);
+                                        if (hit) {
+                                            tc.sendCustomAction(a, new android.os.Bundle());
+                                            Logs.i(TAG, "CTRL favor -> " + n);
+                                            return;
+                                        }
+                                    }
+                                }
+                                Logs.d(TAG, "CTRL favor: no custom action");
+                                break;
+                            }
                             default: return;
                         }
                         Logs.i(TAG, "CTRL " + cmd + " -> " + mc.getPackageName());
@@ -207,6 +372,7 @@ final class SystemHook {
                 }
             };
             android.content.IntentFilter f = new android.content.IntentFilter(Transport.ACTION_CTRL);
+            f.addAction(Transport.ACTION_REQ_INFO);
             try {
                 ctx.registerReceiver(recv, f, Context.RECEIVER_EXPORTED);
             } catch (Throwable t) {
@@ -221,6 +387,113 @@ final class SystemHook {
 
 
     /**
+     * 负一屏要当前播放信息（REQ_INFO）时：用我们手里的 MediaController（通用 MediaSession 接口）
+     * 读 metadata/state，回一条 INFO 广播（携带 tag 原样带回）。负一屏那边据此构造 MusicEvent。
+     */
+    private static void sendPlayInfo(Context c, int tag) {
+        try {
+            android.media.session.MediaController mc = findController();
+            if (mc == null) {
+                // 没有 controller（播放器进程被杀了 / 暂停时撤了会话）→ 负一屏没数据、按钮也点不动。
+                // 这里是“安静唤醒”：只拉起 MeiloX 的 service 让它建会话，不补播
+                // （Config.markQuiet → XposedEntry.scheduleAction 看到 quiet 就跳过 K(true)/reapplyPlay），
+                // 这样滑进负一屏不会把暂停的歌播起来，但卡片能拿到数据、按钮也可用了。
+                Logs.d(TAG, "REQ_INFO: no controller -> quiet wake");
+                try { Config.markQuiet(c); } catch (Throwable ignored) { }
+                wakeTarget();
+                retryInfo(c, tag, 1);
+                return;
+            }
+            android.media.MediaMetadata m = mc.getMetadata();
+            android.media.session.PlaybackState ps = mc.getPlaybackState();
+            Intent out = new Intent(Transport.ACTION_INFO);
+            out.putExtra(Transport.EXTRA_TAG, tag);
+            if (m != null) {
+                out.putExtra(Transport.EXTRA_TITLE, m.getString(android.media.MediaMetadata.METADATA_KEY_TITLE));
+                out.putExtra(Transport.EXTRA_ARTIST, m.getString(android.media.MediaMetadata.METADATA_KEY_ARTIST));
+                out.putExtra(Transport.EXTRA_DURATION, m.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION));
+                android.graphics.Bitmap art = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_ART);
+                if (art == null) art = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_ALBUM_ART);
+                if (art == null) art = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_DISPLAY_ICON);
+                Logs.d(TAG, "REQ_INFO art=" + (art != null ? art.getWidth() + "x" + art.getHeight() : "null")
+                        + " keys=" + m.keySet());
+                if (art != null) {
+                    try {
+                        java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                        art.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, bo);
+                        out.putExtra(Transport.EXTRA_ART, bo.toByteArray());
+                        String t0 = m.getString(android.media.MediaMetadata.METADATA_KEY_TITLE);
+                        String a0 = m.getString(android.media.MediaMetadata.METADATA_KEY_ARTIST);
+                        out.putExtra(Transport.EXTRA_COVER,
+                                "fkmedia://cover/" + (t0 == null ? "" : t0) + "/" + (a0 == null ? "" : a0));
+                    } catch (Throwable t) {
+                        Logs.d(TAG, "REQ_INFO art compress failed: " + t);
+                    }
+                }
+            }
+            if (ps != null) {
+                // PlaybackState.getPosition() 是上次更新时的位置，要按 updated/speed 推算当前进度
+                long curPos = ps.getPosition();
+                float sp = ps.getPlaybackSpeed();
+                if (ps.getState() == android.media.session.PlaybackState.STATE_PLAYING && sp > 0f) {
+                    long dt = System.currentTimeMillis() - ps.getLastPositionUpdateTime();
+                    if (dt > 0 && dt < 60000) curPos += (long) (dt * sp);
+                }
+                out.putExtra(Transport.EXTRA_POSITION, curPos);
+                out.putExtra(Transport.EXTRA_STATE, ps.getState());
+            }
+            c.sendBroadcast(out);
+            Logs.d(TAG, "REQ_INFO -> INFO tag=" + tag + " pkg=" + mc.getPackageName());
+        } catch (Throwable t) {
+            Logs.w(TAG, "REQ_INFO failed: " + t);
+        }
+    }
+
+    /** 目标播放器进程是否还活着（活着=只是没有会话，不能当“未启动”去 wake）。 */
+    private static boolean isTargetAlive(Context c) {
+        try {
+            if (c == null) return false;
+            android.app.ActivityManager am =
+                    (android.app.ActivityManager) c.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) return false;
+            // MeiloX（com.neoruaa.meilox）的进程名其实是 com.netease.cloudmusic（appId 10825）,
+            // 按 processName 比对包名对不上 → 用 uid 比对（getPackageUid 拿它的 appId）。
+            int uid = -1;
+            try {
+                uid = c.getPackageManager().getPackageUid(Transport.PKG, 0);
+            } catch (Throwable ignored) { }
+            java.util.List<android.app.ActivityManager.RunningAppProcessInfo> list =
+                    am.getRunningAppProcesses();
+            if (list != null) {
+                for (android.app.ActivityManager.RunningAppProcessInfo p : list) {
+                    if (p == null) continue;
+                    if (uid > 0 && p.uid == uid) return true;
+                    if (Transport.PKG.equals(p.processName)) return true;
+                }
+            }
+        } catch (Throwable t) {
+            Logs.d(TAG, "isTargetAlive failed: " + t);
+        }
+        return false;
+    }
+
+    /** 唤醒后重试：等会话起来再回 INFO（最多 5 次，每次 1s）。 */
+    private static void retryInfo(Context c, int tag, int attempt) {
+        android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        h.postDelayed(() -> {
+            try {
+                if (findController() != null) {
+                    sendPlayInfo(c, tag);
+                } else if (attempt < 5) {
+                    retryInfo(c, tag, attempt + 1);
+                } else {
+                    Logs.d(TAG, "REQ_INFO retry: still no controller");
+                }
+            } catch (Throwable t) { }
+        }, 1000);
+    }
+
+    /**
      * CTRL 广播的发送方校验：能拿到发送包名时，只接受目标播放器 / 小布；
      * 拿不到发送方信息（system context 注册的接收器可能拿不到）时放行，保持兼容。
      */
@@ -229,7 +502,8 @@ final class SystemHook {
             if (android.os.Build.VERSION.SDK_INT < 34) return true;
             String pkg = recv.getSentFromPackage();
             if (pkg == null) return true;
-            return Transport.PKG.equals(pkg) || XposedEntry.XIAOBU.equals(pkg);
+            return Transport.PKG.equals(pkg) || XposedEntry.XIAOBU.equals(pkg)
+                    || XposedEntry.NEGSCREEN.equals(pkg);
         } catch (Throwable t) {
             return true;
         }
@@ -378,10 +652,15 @@ final class SystemHook {
                 if (!ctrlCenterOn()) return r;
                 if (!(r instanceof List)) return r;
                 List<Object> list = (List<Object>) r;
-                if (containsPkg(list)) return r;
                 try {
-                    Object info = newPlayerInfo();
-                    if (info != null) list.add(info);
+                    // 把目标播放器放到「历史播放」的第一位：控制中心默认只认列表第一个
+                    // （原来排第一的是系统自带音乐，划掉后台后再点播放就会拉起它）。
+                    if (containsPkg(list)) {
+                        moveFirst(list);
+                    } else {
+                        Object info = newPlayerInfo();
+                        if (info != null) list.add(0, info);
+                    }
                     putHistoryMap(chain.getThisObject());
                 } catch (Throwable t) {
                     Logs.w(TAG, "append history item failed: " + t);
@@ -436,7 +715,81 @@ final class SystemHook {
         }));
     }
 
+    /**
+     * 控制中心媒体面板的播放/暂停走 playbackCommandDataProc(int, MediaController)（1=play 2=pause ...）。
+     * 在这里 markAction：用户按了暂停/切歌等，播放器侧 reapplyPlay 就会立刻停手，
+     * 避免「刚唤醒就点暂停」在 3 秒内被补回播放（误触）。
+     */
+    private static void hookPlaybackCommand(final XposedEntry mod, Class<?> cls) {
+        Method m = null;
+        for (Method c : cls.getDeclaredMethods()) {
+            if ("playbackCommandDataProc".equals(c.getName()) && c.getParameterCount() == 2
+                    && c.getParameterTypes()[0] == int.class) {
+                m = c;
+                break;
+            }
+        }
+        if (m == null) { Logs.w(TAG, "playbackCommandDataProc not found"); return; }
+        m.setAccessible(true);
+        handles.add(mod.hook(m).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(new Hooker() {
+            @Override
+            public Object intercept(Chain chain) throws Throwable {
+                try {
+                    Logs.d(TAG, "playbackCommandDataProc cmd=" + chain.getArg(0));
+                    Context c = systemContext();
+                    if (c != null) Config.markAction(c);
+                } catch (Throwable ignored) { }
+                return chain.proceed();
+            }
+        }));
+    }
+
     /** ColorOS 自启管理会拦我们的 startService；对外入口 shouldPreventStartService 对私有 action 返回 false */
+    /**
+     * 放行负一屏对 MediaSessionService 的读取权限（enforceMediaPermissions 会检查
+     * MEDIA_CONTENT_CONTROL / NotificationListener，负一屏都没有 → 抛 SecurityException）。
+     * 放行后负一屏自己的 getActiveSessions 就能拿到 MeiloX 的 MediaController（通用 MediaSession 接口）。
+     */
+    private static void hookMediaPermission(final XposedEntry mod, ClassLoader sysCl) {
+        try {
+            Class<?> cls = null;
+            try {
+                cls = Class.forName("com.android.server.media.MediaSessionService", false, sysCl);
+            } catch (Throwable ignored) { }
+            if (cls == null) cls = tryClass("com.android.server.media.MediaSessionService");
+            if (cls == null) { Logs.w(TAG, "MediaSessionService not found"); return; }
+            Method m = null;
+            for (Method c : cls.getDeclaredMethods()) {
+                if ("enforceMediaPermissions".equals(c.getName())
+                        && c.getParameterCount() == 4
+                        && c.getParameterTypes()[0] == String.class
+                        && c.getParameterTypes()[1] == int.class
+                        && c.getParameterTypes()[2] == int.class
+                        && c.getParameterTypes()[3] == int.class) {
+                    m = c;
+                    break;
+                }
+            }
+            if (m == null) { Logs.w(TAG, "enforceMediaPermissions not found"); return; }
+            m.setAccessible(true);
+            handles.add(mod.hook(m).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(new Hooker() {
+                @Override
+                public Object intercept(Chain chain) throws Throwable {
+                    try {
+                        Object pkg = chain.getArg(0);
+                        if (pkg instanceof String && XposedEntry.NEGSCREEN.equals(pkg)) {
+                            return null;   // 放行：负一屏读 MediaSession
+                        }
+                    } catch (Throwable ignored) { }
+                    return chain.proceed();
+                }
+            }));
+            Logs.i(TAG, "hooked MediaSessionService.enforceMediaPermissions (allow neg screen)");
+        } catch (Throwable t) {
+            Logs.w(TAG, "hook MediaSessionService failed: " + t);
+        }
+    }
+
     private static void hookOplusAppStartup(final XposedEntry mod) {
         Class<?> cls = tryClass(OPPO_ASU);
         if (cls == null) { Logs.w(TAG, "OplusAppStartupManager not found"); return; }
@@ -465,6 +818,23 @@ final class SystemHook {
     }
 
     // ---------- 工具 ----------
+
+    /** 把目标包名的项挪到列表第一位（如果它已在别的位置）。 */
+    @SuppressWarnings("unchecked")
+    private static void moveFirst(List<Object> list) {
+        for (int i = 1; i < list.size(); i++) {
+            Object o = list.get(i);
+            if (o == null) continue;
+            try {
+                Method g = o.getClass().getMethod("getPackageName");
+                if (Transport.PKG.equals(g.invoke(o))) {
+                    list.remove(i);
+                    list.add(0, o);
+                    return;
+                }
+            } catch (Throwable ignored) { }
+        }
+    }
 
     private static boolean containsPkg(List<?> list) {
         for (Object o : list) {

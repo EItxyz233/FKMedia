@@ -24,12 +24,39 @@ final class Transport {
     /** CTRL 的 extra 键：cmd = play|pause|next|prev */
     static final String EXTRA_CMD = "cmd";
 
+    /** 请求当前播放信息（负一屏 → system_server）：system_server 读 MediaController 后回 INFO 广播 */
+    static final String ACTION_REQ_INFO = "fkmedia.coloros.REQ_INFO";
+    /** 当前播放信息（system_server → 负一屏） */
+    static final String ACTION_INFO = "fkmedia.coloros.INFO";
+    static final String EXTRA_TITLE = "title";
+    static final String EXTRA_ARTIST = "artist";
+    static final String EXTRA_DURATION = "duration";
+    static final String EXTRA_POSITION = "position";
+    static final String EXTRA_STATE = "state";
+    /** 请求方（负一屏）的进程内标识，原样带回 */
+    static final String EXTRA_TAG = "tag";
+    /** 封面：JPEG 字节（MediaMetadata 的 ART Bitmap 压缩后） */
+    static final String EXTRA_ART = "art";
+    /** 封面 URL（负一屏 Song.coverUrl 用，稳定值，名字里带歌曲标题以便换歌后刷新） */
+    static final String EXTRA_COVER = "cover";
+
     static final String CMD_PLAY = "play";
     static final String CMD_PAUSE = "pause";
     static final String CMD_NEXT = "next";
     static final String CMD_PREV = "prev";
+    static final String CMD_TOGGLE = "toggle";
+    static final String CMD_FAVOR = "favor";
 
     private Transport() {}
+
+    /** 请求当前播放信息（负一屏 → system_server；system_server 读 MediaController 后回 INFO）。 */
+    static void reqInfo(Context ctx, int tag) {
+        try {
+            Intent i = new Intent(ACTION_REQ_INFO);
+            i.putExtra(EXTRA_TAG, tag);
+            ctx.sendBroadcast(i);
+        } catch (Throwable ignored) { }
+    }
 
     /** 发一个动作请求（play/pause/next/prev）→ system_server → MediaController。 */
     static void ctrl(Context ctx, String cmd) {

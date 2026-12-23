@@ -27,6 +27,7 @@ import io.github.libxposed.api.XposedInterface.Hooker;
 public final class XposedEntry extends XposedModule {
     private static final String TAG = "FKMedia";
     static final String XIAOBU = "com.heytap.speechassist";
+    static final String NEGSCREEN = "com.coloros.assistantscreen";
 
     /** 等 MeiloX 的恢复协程把 PlaybackSnapshot 装回队列的最长时间 */
     private static final int WAIT_MS = 10000;
@@ -55,6 +56,8 @@ public final class XposedEntry extends XposedModule {
                 hookService(param.getClassLoader());
             } else if (XIAOBU.equals(pkg)) {
                 XiaobuHook.install(this, param.getClassLoader(), playerHooks);
+            } else if (NEGSCREEN.equals(pkg)) {
+                NegScreenHook.install(this, param.getClassLoader(), playerHooks);
             }
         } catch (Throwable t) {
             Logs.e(TAG, "hook failed: " + t);
@@ -82,12 +85,13 @@ public final class XposedEntry extends XposedModule {
         }
         String cur = currentPackage();
         Logs.init(this, appContext());
-        if (Transport.PKG.equals(cur) || XIAOBU.equals(cur)) {
+        if (Transport.PKG.equals(cur) || XIAOBU.equals(cur) || NEGSCREEN.equals(cur)) {
             try {
                 ClassLoader cl = appClassLoader();
                 if (cl != null) {
                     if (Transport.PKG.equals(cur)) hookService(cl);
-                    else XiaobuHook.install(this, cl, playerHooks);
+                    else if (XIAOBU.equals(cur)) XiaobuHook.install(this, cl, playerHooks);
+                    else NegScreenHook.install(this, cl, playerHooks);
                 }
             } catch (Throwable t) {
                 Logs.e(TAG, "hot reload hook failed: " + t);
@@ -202,6 +206,90 @@ public final class XposedEntry extends XposedModule {
         Logs.i(TAG, "hooked " + Transport.SVC + ".onStartCommand");
     }
 
+    // ---------- 用户暂停检测（打断 reapplyPlay）----------
+
+    private static volatile long sPauseHookAt;
+    private static Class<?> sPauseHookedClass;
+
+    /**
+     * 用户暂停检测：MeiloX 的 player（media3 Player）里 pause() 被混淆成 K(false)（setPlayWhenReady(false)），
+     * 所以 hook 它的 K(boolean)：
+     *   - 参数 true  —— 是我们自己补播用的，忽略
+     *   - 参数 false —— 用户按了暂停 / 停止，记时间，reapplyPlay 就停手
+     * 如果能找到 pause() 方法也一起 hook（通用兼容）。
+     */
+    private void ensurePauseHook(Object player) {
+        if (player == null) return;
+        Class<?> c = player.getClass();
+        if (sPauseHookedClass == c) return;
+        boolean any = false;
+        try {
+            Method k = findMethod(c, "K", boolean.class);
+            if (k != null) {
+                k.setAccessible(true);
+                playerHooks.add(hook(k).setExceptionMode(ExceptionMode.PROTECTIVE)
+                        .setId("fkmedia-player-K")
+                        .intercept(new Hooker() {
+                            @Override
+                            public Object intercept(Chain chain) throws Throwable {
+                                try {
+                                    Object a0 = chain.getArg(0);
+                                    if (Boolean.FALSE.equals(a0)) {
+                                        sPauseHookAt = System.currentTimeMillis();
+                                        Logs.d(TAG, "player K(false) observed");
+                                        // 诊断：谁调用的（排除其它 App / 系统主动暂停）
+                                        try {
+                                            StackTraceElement[] st = new Throwable().getStackTrace();
+                                            StringBuilder sb = new StringBuilder("player K(false) stack:");
+                                            for (int i = 0; i < Math.min(st.length, 12); i++) {
+                                                sb.append(" | ").append(st[i].getClassName())
+                                                        .append('.').append(st[i].getMethodName());
+                                            }
+                                            Logs.d(TAG, sb.toString());
+                                        } catch (Throwable ignored) { }
+                                    }
+                                } catch (Throwable ignored) { }
+                                return chain.proceed();
+                            }
+                        }));
+                any = true;
+            }
+        } catch (Throwable t) {
+            Logs.d(TAG, "hook player.K failed: " + t);
+        }
+        try {
+            Method pause = findMethod(c, "pause");
+            if (pause != null) {
+                pause.setAccessible(true);
+                playerHooks.add(hook(pause).setExceptionMode(ExceptionMode.PROTECTIVE)
+                        .setId("fkmedia-player-pause")
+                        .intercept(new Hooker() {
+                            @Override
+                            public Object intercept(Chain chain) throws Throwable {
+                                try {
+                                    sPauseHookAt = System.currentTimeMillis();
+                                    Logs.d(TAG, "player pause observed");
+                                } catch (Throwable ignored) { }
+                                return chain.proceed();
+                            }
+                        }));
+                any = true;
+            }
+        } catch (Throwable t) {
+            Logs.d(TAG, "hook player.pause failed: " + t);
+        }
+        if (any) {
+            sPauseHookedClass = c;
+            Logs.i(TAG, "hooked player pause-detection on " + c.getName());
+        }
+    }
+
+    /** 是否在 startedAt 之后被用户暂停过（或以其他方式来自控制中心的操作）。 */
+    private static boolean userPausedSince(long startedAt, Object svc) {
+        if (sPauseHookAt > startedAt) return true;
+        return svc instanceof Context && Config.actionAt((Context) svc) > startedAt;
+    }
+
     /** 上一个 action 的登记时间（防重复：ColorOS 的 DOWN/UP 或连点会连发两次 ACTION_RESUME） */
     private long lastActionAt;
     private String lastAction;
@@ -224,6 +312,7 @@ public final class XposedEntry extends XposedModule {
 
         final Handler h = new Handler(Looper.getMainLooper());
         final long deadline = System.currentTimeMillis() + WAIT_MS;
+        final long startedAt = System.currentTimeMillis();
         h.post(new Runnable() {
             @Override
             public void run() {
@@ -242,10 +331,19 @@ public final class XposedEntry extends XposedModule {
                         return;
                     }
                     // 走到这里的只剩 ACTION_RESUME（唤醒后起播）
+                    ensurePauseHook(player);
+                    // 安静唤醒（REQ_INFO 触发：负一屏滑进来要信息）→ 只拉起进程/建会话，不补播，
+                    // 否则暂停的歌会被“滑一下负一屏”重新播起来。
+                    long quiet = svc instanceof Context ? Config.quietAt((Context) svc) : 0L;
+                    if (quiet > startedAt - 3000 && quiet > 0) {
+                        Logs.d(TAG, "quiet wake: skip play (action=" + action + ")");
+                        return;
+                    }
                     invokeBool(player, "K", true);
                     // 恢复协程会把快照里的 playWhenReady 再覆盖一次（常为 false），
                     // 导致"封面出来但仍暂停"。持续补 K(true) 把它拉回来。
-                    reapplyPlay(h, svc, 12);
+                    // 但用户一旦有操作（CTRL 广播 → markAction），立刻停手。
+                    reapplyPlay(h, svc, 12, startedAt);
                     Logs.d(TAG, "action " + action);
                 } catch (Throwable t) {
                     Logs.e(TAG, "action failed: " + t);
@@ -254,19 +352,26 @@ public final class XposedEntry extends XposedModule {
         });
     }
 
-    /** 持续补 K(true)：每 250ms 一次，共 n 次（覆盖恢复协程把 playWhenReady 写回 false）。 */
-    private void reapplyPlay(final Handler h, final Object svc, final int n) {
+    /**
+     * 持续补 K(true)：每 250ms 一次，共 n 次（覆盖恢复协程把 playWhenReady 写回 false）。
+     * startedAt 之后若用户有动作（Config.actionAt > startedAt），立即停止补播。
+     */
+    private void reapplyPlay(final Handler h, final Object svc, final int n, final long startedAt) {
         if (n <= 0) return;
         h.postDelayed(new Runnable() {
             @Override
             public void run() {
                 try {
+                    if (userPausedSince(startedAt, svc)) {
+                        Logs.d(TAG, "reapply stopped by user action");
+                        return;
+                    }
                     Object player = invokePlayer(svc);
                     if (player != null) invokeBool(player, "K", true);
                 } catch (Throwable t) {
                     Logs.d(TAG, "reapply failed: " + t);
                 }
-                reapplyPlay(h, svc, n - 1);
+                reapplyPlay(h, svc, n - 1, startedAt);
             }
         }, 250);
     }

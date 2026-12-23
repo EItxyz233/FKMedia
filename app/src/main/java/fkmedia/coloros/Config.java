@@ -18,6 +18,10 @@ public final class Config {
     public static final String K_CTRL_CENTER = "fkmedia_ctrl_center";
     public static final String K_XIAOBU = "fkmedia_xiaobu";
     public static final String K_DEBUG = "fkmedia_debug";
+    /** 用户动作时间戳（ms）：CTRL 收到 pause/next/prev/play 时写；播客端 reapplyPlay 读到比自己的开始时间新就停手。 */
+    public static final String K_ACTION_AT = "fkmedia_action_at";
+    /** 安静唤醒的时间戳：负一屏自己要信息时（REQ_INFO）触发的唤醒 —— 只拉起进程建会话，不补播。 */
+    public static final String K_QUIET_AT = "fkmedia_quiet_at";
 
     private Config() {}
 
@@ -54,5 +58,33 @@ public final class Config {
 
     public static boolean debug(Context ctx) {
         return getBool(ctx, K_DEBUG, false);
+    }
+
+    public static long actionAt(Context ctx) {
+        try {
+            return Settings.Secure.getLong(ctx.getContentResolver(), K_ACTION_AT, 0L);
+        } catch (Throwable t) {
+            return 0L;
+        }
+    }
+
+    public static long quietAt(Context ctx) {
+        try {
+            return Settings.Secure.getLong(ctx.getContentResolver(), K_QUIET_AT, 0L);
+        } catch (Throwable t) {
+            return 0L;
+        }
+    }
+
+    public static void markQuiet(Context ctx) {
+        try {
+            Settings.Secure.putLong(ctx.getContentResolver(), K_QUIET_AT, System.currentTimeMillis());
+        } catch (Throwable ignored) { }
+    }
+
+    public static void markAction(Context ctx) {
+        try {
+            Settings.Secure.putLong(ctx.getContentResolver(), K_ACTION_AT, System.currentTimeMillis());
+        } catch (Throwable ignored) { }
     }
 }
