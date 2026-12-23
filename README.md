@@ -90,7 +90,22 @@ adb shell pm grant FKMedia.coloros android.permission.WRITE_SECURE_SETTINGS
 
 - 需要 JDK 21、Android SDK（compileSdk 37）。
 - 依赖 COUI 2.3.0（`io.github.suqi8.coui.kmp:*`）与 `androidx.activity:activity-compose:1.13.0`。
-- Release 未签名，请自行签名后再安装。
+
+### 签名
+
+Release 包会读取仓库根目录的 `keystore.properties`（**不入库**，`keystore/` 与 `keystore.properties` 都已在 `.gitignore`）：
+
+```properties
+storeFile=keystore/fkmedia.keystore
+storePassword=<store 密码>
+keyAlias=hwh
+keyPassword=<key 密码>
+```
+
+- 没有这个文件时（例如别人克隆仓库 / CI），release 仍会构建，只是输出未签名的包。
+- 签名用的 keystore（`keystore/fkmedia.keystore`）与密码属于作者私钥，**不随仓库公开**，请自行保管；
+  证书指纹（SHA-256）：`E2:FD:90:D1:B7:14:63:C0:12:A0:E0:DA:66:01:0E:78:40:76:B3:53:64:CF:76:18:64:60:C2:65:5D:B9:D3:18`。
+- 发布版 APK 已用该密钥签名，可直接覆盖安装旧版本。
 
 ## 配置项（Settings.Secure）
 

@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -5,9 +7,27 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+// 发布签名：keystore 与密码放在仓库根目录的 keystore.properties（不入库）。
+// 没有这个文件（例如 CI 或别人克隆）就跳过签名，仍可出 unsigned 包。
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties().also { p ->
+    if (keystorePropsFile.exists()) keystorePropsFile.inputStream().use { p.load(it) }
+}
+
 android {
     namespace = "fkmedia.coloros"
     compileSdk = 37
+
+    signingConfigs {
+        if (keystorePropsFile.exists()) {
+            create("release") {
+                storeFile = rootProject.file(keystoreProps.getProperty("storeFile"))
+                storePassword = keystoreProps.getProperty("storePassword")
+                keyAlias = keystoreProps.getProperty("keyAlias")
+                keyPassword = keystoreProps.getProperty("keyPassword")
+            }
+        }
+    }
 
     defaultConfig {
         applicationId = "FKMedia.coloros"
@@ -19,6 +39,9 @@ android {
 
     buildTypes {
         release {
+            if (keystorePropsFile.exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
