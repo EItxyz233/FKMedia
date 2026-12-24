@@ -432,6 +432,10 @@ final class SystemHook {
      * 负一屏要当前播放信息（REQ_INFO）时：用我们手里的 MediaController（通用 MediaSession 接口）
      * 读 metadata/state，回一条 INFO 广播（携带 tag 原样带回）。负一屏那边据此构造 MusicEvent。
      */
+    /** 封面压缩缓存：同一首歌（title|artist）只压一次 JPEG，进度刷新不再重复压图/广播大包。 */
+    private static volatile String sArtKey;
+    private static volatile byte[] sArtBytes;
+
     private static void sendPlayInfo(Context c, int tag) {
         try {
             android.media.session.MediaController mc = findController();
@@ -463,36 +467,48 @@ final class SystemHook {
             android.media.session.PlaybackState ps = mc.getPlaybackState();
             Intent out = new Intent(Transport.ACTION_INFO);
             out.putExtra(Transport.EXTRA_TAG, tag);
+            // 只有元数据真的变了（换歌）才带封面字节；进度刷新只带 title/artist/duration/pos/state。
+            boolean artChanged = false;
+            String artKey = null;
             if (m != null) {
                 String t0 = m.getString(android.media.MediaMetadata.METADATA_KEY_TITLE);
                 String a0 = m.getString(android.media.MediaMetadata.METADATA_KEY_ARTIST);
                 out.putExtra(Transport.EXTRA_TITLE, t0);
                 out.putExtra(Transport.EXTRA_ARTIST, a0);
-                out.putExtra(Transport.EXTRA_DURATION, m.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION));
                 long dur0 = m.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION);
+                out.putExtra(Transport.EXTRA_DURATION, dur0);
                 boolean changed = (t0 == null ? sLastTitle != null : !t0.equals(sLastTitle))
                         || (a0 == null ? sLastArtist != null : !a0.equals(sLastArtist));
                 sLastTitle = t0;
                 sLastArtist = a0;
                 sLastDur = dur0;
-                android.graphics.Bitmap art = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_ART);
-                if (art == null) art = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_ALBUM_ART);
-                if (art == null) art = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_DISPLAY_ICON);
-                Logs.d(TAG, "REQ_INFO art=" + (art != null ? art.getWidth() + "x" + art.getHeight() : "null")
-                        + " keys=" + m.keySet());
-                if (art != null) {
-                    try {
-                        java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
-                        art.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, bo);
-                        out.putExtra(Transport.EXTRA_ART, bo.toByteArray());
-                        String cover = "fkmedia://cover/" + (t0 == null ? "" : t0) + "/" + (a0 == null ? "" : a0);
-                        out.putExtra(Transport.EXTRA_COVER, cover);
-                        sLastCover = cover;
-                        if (changed) saveSnapshot(c, t0, a0, dur0, cover);
-                    } catch (Throwable t) {
-                        Logs.d(TAG, "REQ_INFO art compress failed: " + t);
+                artKey = (t0 == null ? "" : t0) + "|" + (a0 == null ? "" : a0);
+                artChanged = !artKey.equals(sArtKey);
+                if (artChanged) {
+                    android.graphics.Bitmap art = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_ART);
+                    if (art == null) art = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_ALBUM_ART);
+                    if (art == null) art = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_DISPLAY_ICON);
+                    Logs.d(TAG, "REQ_INFO art=" + (art != null ? art.getWidth() + "x" + art.getHeight() : "null")
+                            + " keys=" + m.keySet());
+                    sArtBytes = null;
+                    if (art != null) {
+                        try {
+                            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                            art.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, bo);
+                            sArtBytes = bo.toByteArray();
+                        } catch (Throwable t) {
+                            Logs.d(TAG, "REQ_INFO art compress failed: " + t);
+                        }
                     }
+                    sArtKey = artKey;
                 }
+                String cover = "fkmedia://cover/" + (t0 == null ? "" : t0) + "/" + (a0 == null ? "" : a0);
+                out.putExtra(Transport.EXTRA_COVER, cover);
+                sLastCover = cover;
+                if (changed) saveSnapshot(c, t0, a0, dur0, cover);
+            }
+            if (artChanged && sArtBytes != null) {
+                out.putExtra(Transport.EXTRA_ART, sArtBytes);
             }
             if (ps != null) {
                 // PlaybackState.getPosition() 是上次更新时的位置，要按 updated/speed 推算当前进度
@@ -506,7 +522,8 @@ final class SystemHook {
                 out.putExtra(Transport.EXTRA_STATE, ps.getState());
             }
             c.sendBroadcast(out);
-            Logs.d(TAG, "REQ_INFO -> INFO tag=" + tag + " pkg=" + mc.getPackageName());
+            Logs.d(TAG, "REQ_INFO -> INFO tag=" + tag + " pkg=" + mc.getPackageName()
+                    + " art=" + (artChanged && sArtBytes != null ? sArtBytes.length : 0));
         } catch (Throwable t) {
             Logs.w(TAG, "REQ_INFO failed: " + t);
         }

@@ -348,6 +348,8 @@ public final class XposedEntry extends XposedModule {
      * 持续补 K(true)：每 250ms 一次，共 n 次（覆盖恢复协程把 playWhenReady 写回 false）。
      * startedAt 之后若用户有动作（Config.actionAt > startedAt），立即停止补播。
      */
+    private int playReadyStreak;
+
     private void reapplyPlay(final Handler h, final Object svc, final int n, final long startedAt) {
         if (n <= 0) return;
         h.postDelayed(new Runnable() {
@@ -359,13 +361,39 @@ public final class XposedEntry extends XposedModule {
                         return;
                     }
                     Object player = invokePlayer(svc);
-                    if (player != null) invokeBool(player, "K", true);
+                    if (player != null) {
+                        // 恢复协程已经把我们补的 playWhenReady 保留下来了（真的在播）→ 不用再补。
+                        // 保守：要连续 2 次为 true 且已经补过 1 秒（n <= 8）才停，防止恢复协程
+                        // 在 250ms 之后再盖一次 playWhenReady=false。
+                        if (n <= 8 && isPlayWhenReady(player)) {
+                            if (playReadyStreak >= 2) {
+                                Logs.d(TAG, "reapply: already playing, stop");
+                                return;
+                            }
+                            playReadyStreak++;
+                        } else {
+                            playReadyStreak = 0;
+                        }
+                        invokeBool(player, "K", true);
+                    }
                 } catch (Throwable t) {
                     Logs.d(TAG, "reapply failed: " + t);
                 }
                 reapplyPlay(h, svc, n - 1, startedAt);
             }
         }, 250);
+    }
+
+    /** media3 Player.getPlayWhenReady()（个别版本可能被混淆，找不到就当 false 继续补）。 */
+    private static boolean isPlayWhenReady(Object player) {
+        try {
+            Method m = findMethod(player.getClass(), "getPlayWhenReady");
+            if (m == null) return false;
+            m.setAccessible(true);
+            return Boolean.TRUE.equals(m.invoke(player));
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     private static void invokeBool(Object player, String name, boolean v) throws Exception {

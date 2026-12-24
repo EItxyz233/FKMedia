@@ -1196,64 +1196,6 @@ final class NegScreenHook {
             }
         }
 
-        /** 找 FKMedia 的活跃 MediaController（MediaSession 通用接口）。 */
-        private android.media.session.MediaController findMeiloxController(Context ctx, ClassLoader cl) {
-            try {
-                if (ctx == null) return null;
-                android.media.session.MediaSessionManager msm =
-                        (android.media.session.MediaSessionManager) ctx.getSystemService("media_session");
-                if (msm == null) return null;
-                Object svc = Class.forName(CLS_LISTENER_SVC, false, cl);
-                java.util.List<android.media.session.MediaController> list =
-                        msm.getActiveSessions(componentName(ctx, svc));
-                if (list == null) return null;
-                for (android.media.session.MediaController mc : list) {
-                    if (mc != null && Transport.PKG.equals(mc.getPackageName())) return mc;
-                }
-            } catch (Throwable t) {
-                Logs.d(TAG, "neg findMeiloxController failed: " + t
-                        + " ctx=" + (ctx == null ? null : ctx.getPackageName())
-                        + " uid=" + (ctx == null ? -1 : ctx.getApplicationInfo().uid));
-            }
-            return null;
-        }
-
-        private android.content.ComponentName componentName(Context c, Object svcClass) {
-            return new android.content.ComponentName(c, (Class<?>) svcClass);
-        }
-
-        /** 用 MediaController 的 metadata 构造负一屏的 api.Song。 */
-        private Object buildSong(android.media.session.MediaController mc, ClassLoader cl) {
-            try {
-                android.media.MediaMetadata m = mc.getMetadata();
-                if (m == null) return null;
-                android.media.session.PlaybackState ps = mc.getPlaybackState();
-                String title = m.getString(android.media.MediaMetadata.METADATA_KEY_TITLE);
-                String artist = m.getString(android.media.MediaMetadata.METADATA_KEY_ARTIST);
-                String album = m.getString(android.media.MediaMetadata.METADATA_KEY_ALBUM);
-                long dur = m.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION);
-                long pos = ps != null ? ps.getPosition() : 0L;
-                java.lang.reflect.Constructor<?> ctor = Class.forName(
-                        "com.oplus.assistantscreen.card.supermusic.plugin.service.api.Song",
-                        false, cl).getConstructor(
-                        String.class, int.class, String.class, String.class, String.class,
-                        int.class, long.class, long.class, java.util.List.class);
-                return ctor.newInstance(
-                        String.valueOf(title == null ? "" : title.hashCode()),
-                        0,
-                        title == null ? "" : title,
-                        artist == null ? "" : artist,
-                        "",
-                        0,
-                        dur > 0 ? dur : 0L,
-                        pos > 0 ? pos : 0L,
-                        java.util.Collections.emptyList());
-            } catch (Throwable t) {
-                Logs.d(TAG, "neg buildSong failed: " + t);
-                return null;
-            }
-        }
-
         private int playState(android.media.session.MediaController mc) {
             try {
                 android.media.session.PlaybackState ps = mc.getPlaybackState();

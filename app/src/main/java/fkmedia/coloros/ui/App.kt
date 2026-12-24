@@ -6,9 +6,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.Dp
 import io.github.suqi8.coui.kmp.nav.core.NavDisplay
 import io.github.suqi8.coui.kmp.nav.core.NavDisplayEffects
-import androidx.compose.ui.unit.dp
 import io.github.suqi8.coui.kmp.nav.core.NavKey
 import io.github.suqi8.coui.kmp.nav.core.rememberNavBackStack
 import io.github.suqi8.coui.kmp.theme.COUITheme
@@ -42,8 +42,8 @@ fun App() {
                 modifier = Modifier.fillMaxSize(),
                 onBack = { backStack.removeLastOrNull() },
                 effects = NavDisplayEffects(
-                    enableCornerClip = false,
-                    cornerClipRadius = 0.dp,
+                    enableCornerClip = true,
+                    cornerClipRadius = Dp.Unspecified, // 跟随系统屏幕圆角
                 ),
             ) {
                 entry<Route.Settings> { SettingsPage(onOpenAbout = { backStack.add(Route.About) }) }
