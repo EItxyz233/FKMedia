@@ -746,6 +746,7 @@ final class NegScreenHook {
                         Object ret = chain.proceed();
                         try {
                             if (enabled()) appendSelf(ret, cl);
+                            else removeSelf(ret);
                         } catch (Throwable t) {
                             Logs.w(TAG, "neg screen: append source failed: " + t);
                         }
@@ -789,6 +790,7 @@ final class NegScreenHook {
                     try {
                         Logs.d(TAG, "neg screen: getMusicSourceList -> " + (ret == null ? null : ret.getClass().getSimpleName()));
                         if (enabled()) appendSelf(ret, cl);
+                        else removeSelf(ret);
                     } catch (Throwable t) {
                         Logs.w(TAG, "neg screen: append source failed: " + t);
                     }
@@ -798,6 +800,27 @@ final class NegScreenHook {
             Logs.i(TAG, "neg screen: hooked MusicDataManager.getMusicSourceList");
         } catch (Throwable t) {
             Logs.w(TAG, "neg screen: hook MusicDataManager failed: " + t);
+        }
+    }
+
+    /** 开关关掉后，把 FKMedia 从缓存过的音源列表里摘掉（列表是 lazy 缓存，不清就一直留着）。 */
+    private static void removeSelf(Object ret) {
+        if (!(ret instanceof List)) return;
+        try {
+            @SuppressWarnings("unchecked")
+            List<Object> list = (List<Object>) ret;
+            boolean changed = false;
+            for (int i = list.size() - 1; i >= 0; i--) {
+                Object o = list.get(i);
+                if (o == null) continue;
+                try {
+                    Object pkg = o.getClass().getMethod("getAppPackage").invoke(o);
+                    if (Transport.PKG.equals(pkg)) { list.remove(i); changed = true; }
+                } catch (Throwable ignored) { }
+            }
+            if (changed) Logs.i(TAG, "neg screen: FKMedia source removed (switch off)");
+        } catch (Throwable t) {
+            Logs.d(TAG, "neg screen: removeSelf failed: " + t);
         }
     }
 
