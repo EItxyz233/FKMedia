@@ -389,16 +389,48 @@ final class SystemHook {
     /**
      * 上一次成功读到的播放信息快照：没会话时用它回一条「暂停态」的 INFO，
      * 让负一屏仍显示卡片（歌名/封面/播放键），用户点按钮才会走 CTRL 去唤醒。
-     * 只在内存里（不落盘、不发额外广播）；记住后若 6 小时没有新的播放信息就丢弃，
-     * 把“没会话”恢复成原厂那种空状态。
+     * 内存里一份；换歌时（title/artist 变了）才顺带写一份到 Settings.Secure
+     * （system_server 写不需要权限）—— 这样 system_server 重启（模块热更新）后快照还在。
+     * 记住后若 6 小时没有新的播放信息就丢弃，把“没会话”恢复成原厂那种空状态。
      */
     private static volatile String sLastTitle, sLastArtist, sLastCover;
     private static volatile long sLastDur, sLastAt;
     private static final long SNAPSHOT_TTL_MS = 6 * 60 * 60 * 1000L;
+    private static final String SK_TITLE = "fkmedia_snap_title";
+    private static final String SK_ARTIST = "fkmedia_snap_artist";
+    private static final String SK_DUR = "fkmedia_snap_dur";
+    private static final String SK_COVER = "fkmedia_snap_cover";
+    private static final String SK_AT = "fkmedia_snap_at";
 
-    private static boolean snapshotValid() {
+    private static boolean snapshotValid(Context c) {
+        if (sLastTitle == null && sLastArtist == null) loadSnapshot(c);
         return (sLastTitle != null || sLastArtist != null)
                 && System.currentTimeMillis() - sLastAt < SNAPSHOT_TTL_MS;
+    }
+
+    private static void loadSnapshot(Context c) {
+        try {
+            String t = android.provider.Settings.Secure.getString(c.getContentResolver(), SK_TITLE);
+            String a = android.provider.Settings.Secure.getString(c.getContentResolver(), SK_ARTIST);
+            if (t == null && a == null) return;
+            sLastTitle = t;
+            sLastArtist = a;
+            sLastDur = android.provider.Settings.Secure.getLong(c.getContentResolver(), SK_DUR, 0L);
+            sLastCover = android.provider.Settings.Secure.getString(c.getContentResolver(), SK_COVER);
+            sLastAt = android.provider.Settings.Secure.getLong(c.getContentResolver(), SK_AT, 0L);
+        } catch (Throwable ignored) { }
+    }
+
+    /** 换歌时写一份快照（system_server 写 Settings.Secure 不需要额外权限）。 */
+    private static void saveSnapshot(Context c, String title, String artist, long dur, String cover) {
+        try {
+            android.content.ContentResolver cr = c.getContentResolver();
+            android.provider.Settings.Secure.putString(cr, SK_TITLE, title);
+            android.provider.Settings.Secure.putString(cr, SK_ARTIST, artist);
+            android.provider.Settings.Secure.putLong(cr, SK_DUR, dur);
+            android.provider.Settings.Secure.putString(cr, SK_COVER, cover);
+            android.provider.Settings.Secure.putLong(cr, SK_AT, System.currentTimeMillis());
+        } catch (Throwable ignored) { }
     }
 
     /**
@@ -413,7 +445,7 @@ final class SystemHook {
                 // （REQ_INFO 是负一屏周期来问的，唤醒会把暂停的歌播起来）。
                 // 但回一条「上次的快照 + 暂停态」：负一屏卡片仍有内容/播放键，
                 // 用户点播放键 → 负一屏发 CTRL → CTRL 的 no-controller 分支才 wakeTarget。
-                if (snapshotValid()) {
+                if (snapshotValid(c)) {
                     Intent out = new Intent(Transport.ACTION_INFO);
                     out.putExtra(Transport.EXTRA_TAG, tag);
                     out.putExtra(Transport.EXTRA_TITLE, sLastTitle);
@@ -442,9 +474,12 @@ final class SystemHook {
                 out.putExtra(Transport.EXTRA_TITLE, t0);
                 out.putExtra(Transport.EXTRA_ARTIST, a0);
                 out.putExtra(Transport.EXTRA_DURATION, m.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION));
+                long dur0 = m.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION);
+                boolean changed = (t0 == null ? sLastTitle != null : !t0.equals(sLastTitle))
+                        || (a0 == null ? sLastArtist != null : !a0.equals(sLastArtist));
                 sLastTitle = t0;
                 sLastArtist = a0;
-                sLastDur = m.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION);
+                sLastDur = dur0;
                 sLastAt = System.currentTimeMillis();
                 android.graphics.Bitmap art = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_ART);
                 if (art == null) art = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_ALBUM_ART);
@@ -459,6 +494,7 @@ final class SystemHook {
                         String cover = "fkmedia://cover/" + (t0 == null ? "" : t0) + "/" + (a0 == null ? "" : a0);
                         out.putExtra(Transport.EXTRA_COVER, cover);
                         sLastCover = cover;
+                        if (changed) saveSnapshot(c, t0, a0, dur0, cover);
                     } catch (Throwable t) {
                         Logs.d(TAG, "REQ_INFO art compress failed: " + t);
                     }
