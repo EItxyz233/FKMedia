@@ -391,21 +391,18 @@ final class SystemHook {
      * 让负一屏仍显示卡片（歌名/封面/播放键），用户点按钮才会走 CTRL 去唤醒。
      * 内存里一份；换歌时（title/artist 变了）才顺带写一份到 Settings.Secure
      * （system_server 写不需要权限）—— 这样 system_server 重启（模块热更新）后快照还在。
-     * 记住后若 6 小时没有新的播放信息就丢弃，把“没会话”恢复成原厂那种空状态。
+     * 不设过期：这就是“上一次播放的歌”，没会话时负一屏仍能显示它并让你点播放键唤醒。
      */
     private static volatile String sLastTitle, sLastArtist, sLastCover;
-    private static volatile long sLastDur, sLastAt;
-    private static final long SNAPSHOT_TTL_MS = 6 * 60 * 60 * 1000L;
+    private static volatile long sLastDur;
     private static final String SK_TITLE = "fkmedia_snap_title";
     private static final String SK_ARTIST = "fkmedia_snap_artist";
     private static final String SK_DUR = "fkmedia_snap_dur";
     private static final String SK_COVER = "fkmedia_snap_cover";
-    private static final String SK_AT = "fkmedia_snap_at";
 
     private static boolean snapshotValid(Context c) {
         if (sLastTitle == null && sLastArtist == null) loadSnapshot(c);
-        return (sLastTitle != null || sLastArtist != null)
-                && System.currentTimeMillis() - sLastAt < SNAPSHOT_TTL_MS;
+        return sLastTitle != null || sLastArtist != null;
     }
 
     private static void loadSnapshot(Context c) {
@@ -417,7 +414,6 @@ final class SystemHook {
             sLastArtist = a;
             sLastDur = android.provider.Settings.Secure.getLong(c.getContentResolver(), SK_DUR, 0L);
             sLastCover = android.provider.Settings.Secure.getString(c.getContentResolver(), SK_COVER);
-            sLastAt = android.provider.Settings.Secure.getLong(c.getContentResolver(), SK_AT, 0L);
         } catch (Throwable ignored) { }
     }
 
@@ -429,7 +425,6 @@ final class SystemHook {
             android.provider.Settings.Secure.putString(cr, SK_ARTIST, artist);
             android.provider.Settings.Secure.putLong(cr, SK_DUR, dur);
             android.provider.Settings.Secure.putString(cr, SK_COVER, cover);
-            android.provider.Settings.Secure.putLong(cr, SK_AT, System.currentTimeMillis());
         } catch (Throwable ignored) { }
     }
 
@@ -480,7 +475,6 @@ final class SystemHook {
                 sLastTitle = t0;
                 sLastArtist = a0;
                 sLastDur = dur0;
-                sLastAt = System.currentTimeMillis();
                 android.graphics.Bitmap art = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_ART);
                 if (art == null) art = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_ALBUM_ART);
                 if (art == null) art = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_DISPLAY_ICON);
