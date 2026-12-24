@@ -5,18 +5,32 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import fkmedia.coloros.Config
 import fkmedia.coloros.Logs
+import fkmedia.coloros.ScopeRestart
 import io.github.suqi8.coui.kmp.basic.Card
 import io.github.suqi8.coui.kmp.basic.CardListGroup
+import io.github.suqi8.coui.kmp.basic.Icon
+import io.github.suqi8.coui.kmp.basic.IconButton
+import io.github.suqi8.coui.kmp.basic.SnackbarHostState
+import io.github.suqi8.coui.kmp.icon.COUIIcons
+import io.github.suqi8.coui.kmp.icon.extended.Refresh
+import io.github.suqi8.coui.kmp.layout.DialogButtonBar
+import io.github.suqi8.coui.kmp.layout.DialogButtonBarAction
+import io.github.suqi8.coui.kmp.overlay.OverlayDialog
 import io.github.suqi8.coui.kmp.preference.ArrowPreference
 import io.github.suqi8.coui.kmp.preference.OverlayDropdownPreference
 import io.github.suqi8.coui.kmp.preference.PreferenceCategory
 import io.github.suqi8.coui.kmp.preference.SwitchPreference
+import io.github.suqi8.coui.kmp.theme.COUITheme
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
  * FKMedia 设置页（首页）：功能开关 + 日志等级 + 关于入口。
@@ -30,8 +44,42 @@ fun SettingsPage(onOpenAbout: () -> Unit) {
     var negscreen by remember { mutableStateOf(Config.getBool(ctx, Config.K_NEGSCREEN, true)) }
     var cardVisible by remember { mutableStateOf(Config.getBool(ctx, Config.K_CARD_VISIBLE, true)) }
     var debug by remember { mutableStateOf(Config.debug(ctx)) }
+    var showRestartDialog by remember { mutableStateOf(false) }
+    val snackbar = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
 
-    CouiPage(title = "FKMedia") {
+    CouiPage(
+        title = "FKMedia",
+        snackbarHostState = snackbar,
+        actions = {
+            IconButton(onClick = { showRestartDialog = true }) {
+                Icon(
+                    imageVector = COUIIcons.Refresh,
+                    contentDescription = "重启作用域",
+                    tint = COUITheme.colorScheme.labelPrimary,
+                )
+            }
+        },
+        overlays = {
+            OverlayDialog(
+                show = showRestartDialog,
+                title = "重启作用域",
+                summary = "是否重启定义域",
+                onDismissRequest = { showRestartDialog = false },
+            ) {
+                DialogButtonBar(
+                    negative = DialogButtonBarAction("取消", onClick = { showRestartDialog = false }),
+                    positive = DialogButtonBarAction("确定", onClick = {
+                        showRestartDialog = false
+                        scope.launch(Dispatchers.IO) {
+                            val err = ScopeRestart.restart()
+                            snackbar.showSnackbar(if (err == null) "已重启作用域" else "重启失败：$err")
+                        }
+                    }),
+                )
+            }
+        },
+    ) {
         item(key = "feature") {
             PreferenceCategory(title = "功能")
             Card(modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp)) {
