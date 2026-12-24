@@ -72,8 +72,17 @@ fun SettingsPage(onOpenAbout: () -> Unit) {
                     positive = DialogButtonBarAction("确定", onClick = {
                         showRestartDialog = false
                         scope.launch(Dispatchers.IO) {
-                            val err = ScopeRestart.restart()
-                            snackbar.showSnackbar(if (err == null) "已重启作用域" else "重启失败：$err")
+                            val res = ScopeRestart.restart()
+                            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                when (res) {
+                                    is ScopeRestart.Result.Ok ->
+                                        android.widget.Toast.makeText(ctx, "已重启作用域", android.widget.Toast.LENGTH_SHORT).show()
+                                    is ScopeRestart.Result.NoSu ->
+                                        android.widget.Toast.makeText(ctx, "无su权限", android.widget.Toast.LENGTH_SHORT).show()
+                                    is ScopeRestart.Result.Failed ->
+                                        android.widget.Toast.makeText(ctx, "重启失败：${res.reason}", android.widget.Toast.LENGTH_SHORT).show()
+                                }
+                            }
                         }
                     }),
                 )
