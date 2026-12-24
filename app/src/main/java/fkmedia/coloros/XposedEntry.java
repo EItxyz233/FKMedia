@@ -39,6 +39,7 @@ public final class XposedEntry extends XposedModule {
 
     @Override
     public void onSystemServerStarting(XposedModuleInterface.SystemServerStartingParam param) {
+        Config.attach(this);
         Logs.init(this, sysContext());
         if (systemHooked) return;
         systemHooked = true;
@@ -49,6 +50,7 @@ public final class XposedEntry extends XposedModule {
     public void onPackageReady(XposedModuleInterface.PackageReadyParam param) {
         String pkg = packageName(param);
         if (pkg == null) return;
+        Config.attach(this);
         Logs.init(this, appContext());
         if (!playerHooks.isEmpty()) return;
         try {
@@ -76,6 +78,7 @@ public final class XposedEntry extends XposedModule {
     @Override
     public void onHotReloaded(XposedModuleInterface.HotReloadedParam param) {
         if (param.isSystemServer()) {
+            Config.attach(this);
             Logs.init(this, sysContext());
             if (!systemHooked) {
                 systemHooked = true;
@@ -84,6 +87,7 @@ public final class XposedEntry extends XposedModule {
             return;
         }
         String cur = currentPackage();
+        Config.attach(this);
         Logs.init(this, appContext());
         if (Transport.PKG.equals(cur) || XIAOBU.equals(cur) || NEGSCREEN.equals(cur)) {
             try {
@@ -294,7 +298,7 @@ public final class XposedEntry extends XposedModule {
     private long lastActionAt;
     private String lastAction;
 
-    /** 总开关（各作用域调用；ctx 用来读 Settings.Secure）。 */
+    /** 总开关（各作用域调用）。 */
     static boolean enabled(android.content.Context ctx) {
         return Config.enabled(ctx);
     }
@@ -332,13 +336,6 @@ public final class XposedEntry extends XposedModule {
                     }
                     // 走到这里的只剩 ACTION_RESUME（唤醒后起播）
                     ensurePauseHook(player);
-                    // 安静唤醒（REQ_INFO 触发：负一屏滑进来要信息）→ 只拉起进程/建会话，不补播，
-                    // 否则暂停的歌会被“滑一下负一屏”重新播起来。
-                    long quiet = svc instanceof Context ? Config.quietAt((Context) svc) : 0L;
-                    if (quiet > startedAt - 3000 && quiet > 0) {
-                        Logs.d(TAG, "quiet wake: skip play (action=" + action + ")");
-                        return;
-                    }
                     invokeBool(player, "K", true);
                     // 恢复协程会把快照里的 playWhenReady 再覆盖一次（常为 false），
                     // 导致"封面出来但仍暂停"。持续补 K(true) 把它拉回来。

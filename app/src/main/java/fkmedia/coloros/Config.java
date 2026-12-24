@@ -1,43 +1,86 @@
 package fkmedia.coloros;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.provider.Settings;
 
+import io.github.libxposed.api.XposedInterface;
+
 /**
- * 配置：存在 Settings.Secure 的键里（各进程都能读，不依赖 SharedPreferences 的跨进程问题）。
- * GUI（Compose 设置页）修改；hook 需要时读一次（廉价：只读 settings，无常驻监听）。
+ * 配置：模块自己的 SharedPreferences（名字 {@link #PREFS}）。
+ *
+ *  - 模块 app（设置页 GUI）用普通 getSharedPreferences 读写；
+ *  - hook 进程（system_server / 播放器 / 小布 / 负一屏）用 libxposed 的
+ *    {@link XposedInterface#getRemotePreferences(String)} 读同一份 —— 这是 LSPosed 给模块的
+ *    跨进程配置通道（不需要 WRITE_SECURE_SETTINGS 之类的权限）。
  *
  * 键：
- *   fkmedia_enable       总开关（默认 1）
- *   fkmedia_ctrl_center  控制中心唤醒（默认 1）
- *   fkmedia_xiaobu       小布助手（默认 1）
- *   fkmedia_debug        调试日志：详细日志（默认 0）
+ *   enable       总开关（默认 true）
+ *   ctrl_center  控制中心唤醒（默认 true）
+ *   xiaobu       小布助手（默认 true）
+ *   debug        调试日志（默认 false）
+ *
+ * 另外两个「时间戳」是 system_server 写、播放器进程读的跨进程标记，仍放 Settings.Secure
+ * （system_server 写它不需要额外权限，别的进程读也不需要）。
  */
 public final class Config {
-    public static final String K_ENABLE = "fkmedia_enable";
-    public static final String K_CTRL_CENTER = "fkmedia_ctrl_center";
-    public static final String K_XIAOBU = "fkmedia_xiaobu";
-    public static final String K_DEBUG = "fkmedia_debug";
-    /** 用户动作时间戳（ms）：CTRL 收到 pause/next/prev/play 时写；播客端 reapplyPlay 读到比自己的开始时间新就停手。 */
+    public static final String PREFS = "fkmedia_prefs";
+    public static final String K_ENABLE = "enable";
+    public static final String K_CTRL_CENTER = "ctrl_center";
+    public static final String K_XIAOBU = "xiaobu";
+    public static final String K_DEBUG = "debug";
+
+    /** 用户动作时间戳（ms）：CTRL 收到 pause/next/prev/play 时写；播放器侧 reapplyPlay 读到比自己的开始时间新就停手。 */
     public static final String K_ACTION_AT = "fkmedia_action_at";
-    /** 安静唤醒的时间戳：负一屏自己要信息时（REQ_INFO）触发的唤醒 —— 只拉起进程建会话，不补播。 */
-    public static final String K_QUIET_AT = "fkmedia_quiet_at";
+
+    /** hook 进程里拿 remote prefs 用的入口（XposedEntry 初始化时设）。 */
+    private static volatile XposedInterface ipc;
+    /** getRemotePreferences 拿到的实例缓存（LSPosed 的实现每次读会自己 reload 文件）。 */
+    private static volatile SharedPreferences remote;
 
     private Config() {}
 
-    public static boolean getBool(Context ctx, String key, boolean def) {
+    static void attach(XposedInterface i) {
+        ipc = i;
+        remote = null;
+    }
+
+    /** 读 hook 进程用的 SharedPreferences：优先 remote（LSPosed），没有则退回本地（模块 app 自己）。 */
+    private static SharedPreferences prefs(Context ctx) {
+        SharedPreferences r = remote;
+        if (r != null) return r;
+        XposedInterface i = ipc;
+        if (i != null) {
+            try {
+                SharedPreferences sp = i.getRemotePreferences(PREFS);
+                if (sp != null) {
+                    remote = sp;
+                    return sp;
+                }
+            } catch (Throwable ignored) { }
+        }
         try {
-            int v = Settings.Secure.getInt(ctx.getContentResolver(), key, def ? 1 : 0);
-            return v != 0;
+            return ctx != null ? ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE) : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    public static boolean getBool(Context ctx, String key, boolean def) {
+        SharedPreferences sp = prefs(ctx);
+        if (sp == null) return def;
+        try {
+            return sp.getBoolean(key, def);
         } catch (Throwable t) {
             return def;
         }
     }
 
+    /** 只在模块 app（设置页）里调用：写本地 SharedPreferences。 */
     public static boolean putBool(Context ctx, String key, boolean v) {
         try {
-            Settings.Secure.putInt(ctx.getContentResolver(), key, v ? 1 : 0);
-            return true;
+            SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            return sp.edit().putBoolean(key, v).commit();
         } catch (Throwable t) {
             return false;
         }
@@ -66,20 +109,6 @@ public final class Config {
         } catch (Throwable t) {
             return 0L;
         }
-    }
-
-    public static long quietAt(Context ctx) {
-        try {
-            return Settings.Secure.getLong(ctx.getContentResolver(), K_QUIET_AT, 0L);
-        } catch (Throwable t) {
-            return 0L;
-        }
-    }
-
-    public static void markQuiet(Context ctx) {
-        try {
-            Settings.Secure.putLong(ctx.getContentResolver(), K_QUIET_AT, System.currentTimeMillis());
-        } catch (Throwable ignored) { }
     }
 
     public static void markAction(Context ctx) {

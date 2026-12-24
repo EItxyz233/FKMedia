@@ -77,7 +77,6 @@ fun SettingsPage(onOpenAbout: () -> Unit) {
                     item {
                         OverlayDropdownPreference(
                             title = "日志等级",
-                            summary = "普通只记关键事件；调试输出详细日志",
                             items = listOf("普通", "调试"),
                             selectedIndex = if (debug) 1 else 0,
                             onSelectedIndexChange = {

@@ -394,14 +394,10 @@ final class SystemHook {
         try {
             android.media.session.MediaController mc = findController();
             if (mc == null) {
-                // 没有 controller（播放器进程被杀了 / 暂停时撤了会话）→ 负一屏没数据、按钮也点不动。
-                // 这里是“安静唤醒”：只拉起 MeiloX 的 service 让它建会话，不补播
-                // （Config.markQuiet → XposedEntry.scheduleAction 看到 quiet 就跳过 K(true)/reapplyPlay），
-                // 这样滑进负一屏不会把暂停的歌播起来，但卡片能拿到数据、按钮也可用了。
-                Logs.d(TAG, "REQ_INFO: no controller -> quiet wake");
-                try { Config.markQuiet(c); } catch (Throwable ignored) { }
-                wakeTarget();
-                retryInfo(c, tag, 1);
+                // 没 controller = 播放器没会话（被杀 / 暂停后撤了会话）。这里**不**唤醒：
+                // REQ_INFO 是负一屏周期来问的（滑进负一屏就会问），唤醒会把暂停的歌播起来。
+                // 唤醒只在用户点按钮时做（CTRL 指令的 no-controller 分支 → wakeTarget）。
+                Logs.d(TAG, "REQ_INFO: no controller -> skip (no wake)");
                 return;
             }
             android.media.MediaMetadata m = mc.getMetadata();
@@ -449,50 +445,6 @@ final class SystemHook {
         }
     }
 
-    /** 目标播放器进程是否还活着（活着=只是没有会话，不能当“未启动”去 wake）。 */
-    private static boolean isTargetAlive(Context c) {
-        try {
-            if (c == null) return false;
-            android.app.ActivityManager am =
-                    (android.app.ActivityManager) c.getSystemService(Context.ACTIVITY_SERVICE);
-            if (am == null) return false;
-            // MeiloX（com.neoruaa.meilox）的进程名其实是 com.netease.cloudmusic（appId 10825）,
-            // 按 processName 比对包名对不上 → 用 uid 比对（getPackageUid 拿它的 appId）。
-            int uid = -1;
-            try {
-                uid = c.getPackageManager().getPackageUid(Transport.PKG, 0);
-            } catch (Throwable ignored) { }
-            java.util.List<android.app.ActivityManager.RunningAppProcessInfo> list =
-                    am.getRunningAppProcesses();
-            if (list != null) {
-                for (android.app.ActivityManager.RunningAppProcessInfo p : list) {
-                    if (p == null) continue;
-                    if (uid > 0 && p.uid == uid) return true;
-                    if (Transport.PKG.equals(p.processName)) return true;
-                }
-            }
-        } catch (Throwable t) {
-            Logs.d(TAG, "isTargetAlive failed: " + t);
-        }
-        return false;
-    }
-
-    /** 唤醒后重试：等会话起来再回 INFO（最多 5 次，每次 1s）。 */
-    private static void retryInfo(Context c, int tag, int attempt) {
-        android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
-        h.postDelayed(() -> {
-            try {
-                if (findController() != null) {
-                    sendPlayInfo(c, tag);
-                } else if (attempt < 5) {
-                    retryInfo(c, tag, attempt + 1);
-                } else {
-                    Logs.d(TAG, "REQ_INFO retry: still no controller");
-                }
-            } catch (Throwable t) { }
-        }, 1000);
-    }
-
     /**
      * CTRL 广播的发送方校验：能拿到发送包名时，只接受目标播放器 / 小布；
      * 拿不到发送方信息（system context 注册的接收器可能拿不到）时放行，保持兼容。
@@ -509,7 +461,7 @@ final class SystemHook {
         }
     }
 
-    /** 控制中心唤醒开关（Settings.Secure.fkmedia_ctrl_center / 总开关）。 */
+    /** 控制中心唤醒开关（SharedPreferences: ctrl_center / 总开关）。 */
     private static boolean ctrlCenterOn() {
         try {
             Context c = systemContext();

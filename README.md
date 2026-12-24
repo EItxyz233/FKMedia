@@ -12,13 +12,8 @@ ColorOS 媒体控制增强的 LSPosed 模块：让小布助手与控制中心能
 ## 环境
 
 - OnePlus / OPPO 设备，ColorOS 17（Android 17 API 37），LSPosed（libxposed API 102）。
-- 需要授予 `WRITE_SECURE_SETTINGS` 权限，否则设置写入无效：
-
-```sh
-adb shell pm grant FKMedia.coloros android.permission.WRITE_SECURE_SETTINGS
-```
-
-（Root 设备也可用 su 执行同样命令。）
+- 不需要额外权限：设置页的开关存在模块自己的 SharedPreferences 里，hook 侧通过 libxposed 的
+  `XposedInterface.getRemotePreferences()` 读取（LSPosed 提供的跨进程配置通道）。
 
 ## 作用域（LSPosed）
 
@@ -46,8 +41,8 @@ adb shell pm grant FKMedia.coloros android.permission.WRITE_SECURE_SETTINGS
 - **封面**：MeiloX 的 MediaMetadata 带 512x512 的封面 Bitmap。负一屏的封面加载器（`y90.c$a.call`）
   只会按 http(s) URL 用 OkHttp 下载，所以模块在负一屏进程内起了一个只监听 `127.0.0.1:48765` 的
   小 HTTP 服务提供封面 JPEG，把 `Song.coverUrl` 指向它；下载、缓存、解码、高斯模糊背景全部走原厂流程。
-- **无会话唤醒**：滑进负一屏 / 切歌时若 MeiloX 没有会话，会「安静唤醒」——只把播放器进程拉起来建会话，
-  不补播（暂停的歌不会被重新播起来）；只有点了按钮（CTRL 指令）才会真正起播。
+- **唤醒时机**：滑进负一屏（或切歌）时若 MeiloX 没有会话，不会唤醒它（暂停的歌不会被重新播起来）；
+  只有点了卡片上的按钮（CTRL 指令）才会拉起播放器并起播。
 
 已知限制：桌面「音乐聚合卡」小组件只在设备上装有白名单音乐 App（QQ/网易云/酷狗/酷我/音乐）时才会出现，
 这个判定不在负一屏进程里（模块的作用域够不到），所以删掉这些 App 后小组件会消失。
@@ -61,14 +56,16 @@ adb shell pm grant FKMedia.coloros android.permission.WRITE_SECURE_SETTINGS
 - 需要 JDK 21、Android SDK（compileSdk 37）。
 - 依赖 COUI 2.3.0（`io.github.suqi8.coui.kmp:*`）与 `androidx.activity:activity-compose:1.13.0`。
 
-## 配置项（Settings.Secure）
+## 配置项（SharedPreferences `fkmedia_prefs`）
+
+设置页写入模块的 SharedPreferences，hook 进程用 `XposedInterface.getRemotePreferences("fkmedia_prefs")` 读。
 
 | 键 | 说明 | 默认 |
 | --- | --- | --- |
-| `fkmedia_enable` | 总开关 | 1 |
-| `fkmedia_ctrl_center` | 控制中心唤醒 | 1 |
-| `fkmedia_xiaobu` | 小布助手 | 1 |
-| `fkmedia_debug` | 调试日志（0 普通 / 1 调试） | 0 |
+| `enable` | 总开关 | true |
+| `ctrl_center` | 控制中心唤醒 | true |
+| `xiaobu` | 小布助手 | true |
+| `debug` | 调试日志（false 普通 / true 调试） | false |
 
 ## 结构
 

@@ -8,7 +8,7 @@ import io.github.libxposed.api.XposedInterface;
 /**
  * 统一日志出口：两个等级。
  *  - 普通（Normal）：i / w / e —— 始终输出
- *  - 调试（Debug） ：d —— 仅当 Settings.Secure.fkmedia_debug = 1
+ *  - 调试（Debug） ：d —— 仅当配置里 debug = true（SharedPreferences）
  *
  * 用 LSPosed 的 XposedInterface.log 写[模块]日志（LSPosed 日志页面可见）。
  */
