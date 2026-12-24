@@ -70,37 +70,9 @@ final class NegScreenHook {
         hookCardButtons(mod, cl, handles);
         hookEventUpdate(mod, cl, handles);
         hookCoverLoader(mod, cl, handles);
-        hookPkgDiag(mod, cl, handles);
     }
 
-    /** 诊断：看负一屏进程里有没有在按白名单音乐包名查「是否安装」。 */
-    private static void hookPkgDiag(XposedEntry mod, final ClassLoader cl, List<HookHandle> handles) {
-        try {
-            Class<?> apm = Class.forName("android.app.ApplicationPackageManager", false, cl);
-            Method m = apm.getDeclaredMethod("getPackageInfo", String.class, int.class);
-            m.setAccessible(true);
-            handles.add(mod.hook(m).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(new Hooker() {
-                @Override
-                public Object intercept(Chain chain) throws Throwable {
-                    try {
-                        Object p = chain.getArg(0);
-                        if (p instanceof String) {
-                            String s0 = (String) p;
-                            if (s0.contains("music") || s0.contains("heytap") || s0.contains("meilox")) {
-                                Logs.d(TAG, "neg getPackageInfo(" + s0 + ")");
-                            }
-                        }
-                    } catch (Throwable ignored) { }
-                    return chain.proceed();
-                }
-            }));
-            Logs.i(TAG, "neg screen: hooked getPackageInfo (diag)");
-        } catch (Throwable t) {
-            Logs.w(TAG, "neg screen: hook getPackageInfo failed: " + t);
-        }
-    }
-
-    /**
+            /**
      * 负一屏的封面加载器 y90.c$a.call()：它会先按 md5(url) 找本地缓存，
      * 命中就 decodeFile → y90.c.b(ctx,bmp) 生成模糊背景 → 返回 Pair(coverUri, bgUri)。
      * 我们把封面 JPEG 预先写到它的缓存路径（coverFileFor），所以这里不需要干预，

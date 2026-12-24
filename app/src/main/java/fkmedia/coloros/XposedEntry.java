@@ -28,6 +28,7 @@ public final class XposedEntry extends XposedModule {
     private static final String TAG = "FKMedia";
     static final String XIAOBU = "com.heytap.speechassist";
     static final String NEGSCREEN = "com.coloros.assistantscreen";
+    static final String UMS = "com.oplus.pantanal.ums";
 
     /** 等 MeiloX 的恢复协程把 PlaybackSnapshot 装回队列的最长时间 */
     private static final int WAIT_MS = 10000;
@@ -60,6 +61,8 @@ public final class XposedEntry extends XposedModule {
                 XiaobuHook.install(this, param.getClassLoader(), playerHooks);
             } else if (NEGSCREEN.equals(pkg)) {
                 NegScreenHook.install(this, param.getClassLoader(), playerHooks);
+            } else if (UMS.equals(pkg)) {
+                UmsHook.install(this, param.getClassLoader(), playerHooks);
             }
         } catch (Throwable t) {
             Logs.e(TAG, "hook failed: " + t);
@@ -89,13 +92,15 @@ public final class XposedEntry extends XposedModule {
         String cur = currentPackage();
         Config.attach(this);
         Logs.init(this, appContext());
-        if (Transport.PKG.equals(cur) || XIAOBU.equals(cur) || NEGSCREEN.equals(cur)) {
+        if (Transport.PKG.equals(cur) || XIAOBU.equals(cur) || NEGSCREEN.equals(cur)
+                || UMS.equals(cur)) {
             try {
                 ClassLoader cl = appClassLoader();
                 if (cl != null) {
                     if (Transport.PKG.equals(cur)) hookService(cl);
                     else if (XIAOBU.equals(cur)) XiaobuHook.install(this, cl, playerHooks);
-                    else NegScreenHook.install(this, cl, playerHooks);
+                    else if (NEGSCREEN.equals(cur)) NegScreenHook.install(this, cl, playerHooks);
+                    else UmsHook.install(this, cl, playerHooks);
                 }
             } catch (Throwable t) {
                 Logs.e(TAG, "hot reload hook failed: " + t);

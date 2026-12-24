@@ -73,7 +73,7 @@ final class SystemHook {
         }
     }
 
-    /**
+        /**
      * 热重载（安装新版）后，system_server 里原有的 hook 状态被清掉（uninstall），
      * 但新 hook 要等到有方法被调到才会 catchSvc → ensureCtrlReceiver。
      * 如果那段时间没有播放活动，CTRL 接收器就一直没注册（REQ_INFO 没人回 → 负一屏拿不到数据）。
