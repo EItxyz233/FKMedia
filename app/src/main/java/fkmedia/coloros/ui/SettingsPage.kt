@@ -25,8 +25,10 @@ import io.github.suqi8.coui.kmp.preference.SwitchPreference
 fun SettingsPage(onOpenAbout: () -> Unit) {
     val ctx = LocalContext.current
     var enabled by remember { mutableStateOf(Config.enabled(ctx)) }
-    var ctrlCenter by remember { mutableStateOf(Config.ctrlCenter(ctx)) }
-    var xiaobu by remember { mutableStateOf(Config.xiaobu(ctx)) }
+    var ctrlCenter by remember { mutableStateOf(Config.getBool(ctx, Config.K_CTRL_CENTER, true)) }
+    var xiaobu by remember { mutableStateOf(Config.getBool(ctx, Config.K_XIAOBU, true)) }
+    var negscreen by remember { mutableStateOf(Config.getBool(ctx, Config.K_NEGSCREEN, true)) }
+    var cardVisible by remember { mutableStateOf(Config.getBool(ctx, Config.K_CARD_VISIBLE, true)) }
     var debug by remember { mutableStateOf(Config.debug(ctx)) }
 
     CouiPage(title = "FKMedia") {
@@ -49,7 +51,8 @@ fun SettingsPage(onOpenAbout: () -> Unit) {
                         SwitchPreference(
                             title = "控制中心唤醒",
                             summary = "无后台时，媒体中心按播放可拉起并续播",
-                            checked = ctrlCenter,
+                            checked = enabled && ctrlCenter,
+                            enabled = enabled,
                             onCheckedChange = {
                                 ctrlCenter = it
                                 Config.putBool(ctx, Config.K_CTRL_CENTER, it)
@@ -60,10 +63,35 @@ fun SettingsPage(onOpenAbout: () -> Unit) {
                         SwitchPreference(
                             title = "小布助手",
                             summary = "允许小布语音控制 播放/暂停/上一首/下一首",
-                            checked = xiaobu,
+                            checked = enabled && xiaobu,
+                            enabled = enabled,
                             onCheckedChange = {
                                 xiaobu = it
                                 Config.putBool(ctx, Config.K_XIAOBU, it)
+                            },
+                        )
+                    }
+                    item {
+                        SwitchPreference(
+                            title = "负一屏超音乐",
+                            summary = "把 FKMedia 接入负一屏「超音乐」卡片（音源、按钮、进度、封面）",
+                            checked = enabled && negscreen,
+                            enabled = enabled,
+                            onCheckedChange = {
+                                negscreen = it
+                                Config.putBool(ctx, Config.K_NEGSCREEN, it)
+                            },
+                        )
+                    }
+                    item {
+                        SwitchPreference(
+                            title = "音乐聚合卡",
+                            summary = "删掉白名单音乐 App 后，桌面/负一屏的「音乐聚合卡」仍然显示",
+                            checked = enabled && cardVisible,
+                            enabled = enabled,
+                            onCheckedChange = {
+                                cardVisible = it
+                                Config.putBool(ctx, Config.K_CARD_VISIBLE, it)
                             },
                         )
                     }

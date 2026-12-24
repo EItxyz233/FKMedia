@@ -797,7 +797,8 @@ final class SystemHook {
                     try {
                         Object pkg = chain.getArg(0);
                         if (pkg instanceof String && XposedEntry.NEGSCREEN.equals(pkg)) {
-                            return null;   // 放行：负一屏读 MediaSession
+                            Context c = systemContext();
+                            if (c == null || Config.negscreen(c)) return null;   // 放行：负一屏读 MediaSession
                         }
                     } catch (Throwable ignored) { }
                     return chain.proceed();

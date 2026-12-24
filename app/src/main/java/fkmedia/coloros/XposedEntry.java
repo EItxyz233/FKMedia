@@ -246,16 +246,6 @@ public final class XposedEntry extends XposedModule {
                                     if (Boolean.FALSE.equals(a0)) {
                                         sPauseHookAt = System.currentTimeMillis();
                                         Logs.d(TAG, "player K(false) observed");
-                                        // 诊断：谁调用的（排除其它 App / 系统主动暂停）
-                                        try {
-                                            StackTraceElement[] st = new Throwable().getStackTrace();
-                                            StringBuilder sb = new StringBuilder("player K(false) stack:");
-                                            for (int i = 0; i < Math.min(st.length, 12); i++) {
-                                                sb.append(" | ").append(st[i].getClassName())
-                                                        .append('.').append(st[i].getMethodName());
-                                            }
-                                            Logs.d(TAG, sb.toString());
-                                        } catch (Throwable ignored) { }
                                     }
                                 } catch (Throwable ignored) { }
                                 return chain.proceed();

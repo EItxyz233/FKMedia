@@ -7,7 +7,9 @@ ColorOS 媒体控制增强的 LSPosed 模块：让小布助手与控制中心能
 - **控制中心唤醒**：媒体中心在无后台会话时按播放，能拉起播放器并续播。
 - **小布助手**：语音「下一首 / 暂停 / 播放 / 上一首」可控制播放器。
 - **通用动作**：播放/暂停/切歌走 `MediaController.TransportControls`（与系统媒体键同一路径，对任意播放器通用）。
-- **设置页 GUI**：总开关、控制中心唤醒、小布助手、日志等级（普通/调试），关于页。
+- **负一屏超音乐**：把 FKMedia 作为音源接入负一屏「超音乐」卡片（音源、按钮、进度、封面）。
+- **音乐聚合卡**：让 UMS 认为白名单音乐 App 已安装，删了这些 App 后桌面/负一屏的「音乐聚合卡」仍然显示。
+- **设置页 GUI**：总开关、控制中心唤醒、小布助手、负一屏超音乐、音乐聚合卡、日志等级（普通/调试），关于页。
 
 ## 环境
 
@@ -20,7 +22,8 @@ ColorOS 媒体控制增强的 LSPosed 模块：让小布助手与控制中心能
 - `com.neoruaa.meilox`（目标播放器）
 - `system`
 - `com.heytap.speechassist`（小布助手）
-- `com.coloros.assistantscreen`（负一屏「超音乐」卡片：音源列表里显示 FKMedia，图标用「音乐」图标）
+- `com.coloros.assistantscreen`（负一屏「超音乐」卡片：音源列表里显示 FKMedia，图标用模块图标）
+- `com.oplus.pantanal.ums`（卡片平台 UMS：「音乐聚合卡」的显示条件）
 
 ## 负一屏（超音乐卡片）
 
@@ -44,8 +47,9 @@ ColorOS 媒体控制增强的 LSPosed 模块：让小布助手与控制中心能
 - **唤醒时机**：滑进负一屏（或切歌）时若 MeiloX 没有会话，不会唤醒它（暂停的歌不会被重新播起来）；
   只有点了卡片上的按钮（CTRL 指令）才会拉起播放器并起播。
 
-已知限制：桌面「音乐聚合卡」小组件只在设备上装有白名单音乐 App（QQ/网易云/酷狗/酷我/音乐）时才会出现，
-这个判定不在负一屏进程里（模块的作用域够不到），所以删掉这些 App 后小组件会消失。
+桌面/负一屏的「音乐聚合卡」小组件原本只在设备上装有白名单音乐 App（QQ/网易云/酷狗/酷我/音乐）时才出现
+（判定在卡片平台 UMS 的 `CloudCardConfig.appLimit`）。本模块在 UMS 进程里 hook `AppLimitUtil.d/e`，
+让白名单里的 localApp 条件恒为真 —— 不改数据库，删掉这些 App 后卡片依然显示。
 
 ## 构建
 
@@ -65,6 +69,8 @@ ColorOS 媒体控制增强的 LSPosed 模块：让小布助手与控制中心能
 | `enable` | 总开关 | true |
 | `ctrl_center` | 控制中心唤醒 | true |
 | `xiaobu` | 小布助手 | true |
+| `negscreen` | 负一屏超音乐卡片 | true |
+| `card_visible` | 音乐聚合卡（删白名单 App 也显示） | true |
 | `debug` | 调试日志（false 普通 / true 调试） | false |
 
 ## 结构
@@ -74,6 +80,8 @@ app/src/main/java/fkmedia/coloros/
   XposedEntry.java    模块入口与播放器侧 hook（唤醒后起播）
   SystemHook.java      system_server 侧：媒体中心历史白名单 / 拉起 / CTRL 接收器
   XiaobuHook.java      小布助手（n80.b.m 控制器选择）代理控制器
+  NegScreenHook.java   负一屏超音乐卡片（音源/按钮/进度/封面 HTTP）
+  UmsHook.java         UMS 卡片平台（appLimit 里的 localApp 判定）
   Transport.java       动作传输（CTRL 广播 / ACTION_RESUME）
   Config.java          Settings.Secure 配置读写
   Logs.java            日志（普通 / 调试两级）

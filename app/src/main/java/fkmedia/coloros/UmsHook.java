@@ -43,6 +43,18 @@ final class UmsHook {
         return false;
     }
 
+    private static android.content.Context appCtx() {
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object th = at.getMethod("currentActivityThread").invoke(null);
+            if (th != null) {
+                Object app = at.getMethod("getApplication").invoke(th);
+                if (app instanceof android.content.Context) return (android.content.Context) app;
+            }
+        } catch (Throwable ignored) { }
+        return null;
+    }
+
     private static void hookLimit(final XposedEntry mod, final ClassLoader cl,
                                   List<HookHandle> handles, String name, int argc) {
         try {
@@ -62,11 +74,12 @@ final class UmsHook {
                 @Override
                 public Object intercept(Chain chain) throws Throwable {
                     try {
+                        if (!Config.cardVisible(appCtx())) return chain.proceed();
                         Object limit = chain.getArg(0);
                         String key = (String) limit.getClass().getMethod("getKey").invoke(limit);
                         String ext = (String) limit.getClass().getMethod("getExt").invoke(limit);
                         if ("localApp".equals(key) && isMusicPkg(ext)) {
-                            Logs.i(TAG, "ums: appLimit localApp(" + ext + ") -> true");
+                            Logs.d(TAG, "ums: appLimit localApp(" + ext + ") -> true");
                             return Boolean.TRUE;
                         }
                     } catch (Throwable ignored) { }

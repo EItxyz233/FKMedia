@@ -380,14 +380,26 @@ final class NegScreenHook {
                 @Override
                 public void run() {
                     while (true) {
-                        java.net.Socket s = null;
                         try {
-                            s = ssF.accept();
-                            serve(s);
+                            final java.net.Socket s = ssF.accept();
+                            // 每个连接单独处理：慢客户端 / 长连接不会把 accept 循环堵死
+                            Thread c = new Thread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    try {
+                                        s.setSoTimeout(2000);
+                                        serve(s);
+                                    } catch (Throwable t) {
+                                        Logs.d(TAG, "neg cover http serve failed: " + t);
+                                    } finally {
+                                        try { s.close(); } catch (Throwable ignored) { }
+                                    }
+                                }
+                            }, "fkmedia-cover-http-conn");
+                            c.setDaemon(true);
+                            c.start();
                         } catch (Throwable t) {
                             Logs.d(TAG, "neg cover http accept failed: " + t);
-                        } finally {
-                            try { if (s != null) s.close(); } catch (Throwable ignored) { }
                         }
                     }
                 }
@@ -1350,11 +1362,11 @@ final class NegScreenHook {
         return null;
     }
 
-    /** 总开关（传 null 时用 appContext 再试一次）。 */
+    /** 负一屏开关（传 null 时用 appContext 再试一次）。 */
     private static boolean enabled(Context ctx) {
         Context c = ctx != null ? ctx : appContext();
         if (c != null) Logs.refresh(c);
-        return c == null || Config.enabled(c);
+        return c == null || Config.negscreen(c);
     }
 
     private static boolean enabled() {

@@ -33,8 +33,8 @@ android {
         applicationId = "FKMedia.coloros"
         minSdk = 33
         targetSdk = 37
-        versionCode = 6
-        versionName = "1.4.1"
+        versionCode = 7
+        versionName = "1.4.3"
     }
 
     buildTypes {
