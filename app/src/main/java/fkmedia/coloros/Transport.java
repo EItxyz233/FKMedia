@@ -39,6 +39,8 @@ final class Transport {
     static final String EXTRA_ART = "art";
     /** 封面 URL（负一屏 Song.coverUrl 用，稳定值，名字里带歌曲标题以便换歌后刷新） */
     static final String EXTRA_COVER = "cover";
+    /** 请求方没拿到封面（比如负一屏进程刚重启、内存里的封面表是空的）→ 让 system_server 这次强制带 art */
+    static final String EXTRA_WANT_ART = "want_art";
 
     static final String CMD_PLAY = "play";
     static final String CMD_PAUSE = "pause";
@@ -51,9 +53,15 @@ final class Transport {
 
     /** 请求当前播放信息（负一屏 → system_server；system_server 读 MediaController 后回 INFO）。 */
     static void reqInfo(Context ctx, int tag) {
+        reqInfo(ctx, tag, false);
+    }
+
+    /** wantArt=true：请求方没缓存到封面，要求这次 INFO 一定带封面字节。 */
+    static void reqInfo(Context ctx, int tag, boolean wantArt) {
         try {
             Intent i = new Intent(ACTION_REQ_INFO);
             i.putExtra(EXTRA_TAG, tag);
+            if (wantArt) i.putExtra(EXTRA_WANT_ART, true);
             ctx.sendBroadcast(i);
         } catch (Throwable ignored) { }
     }

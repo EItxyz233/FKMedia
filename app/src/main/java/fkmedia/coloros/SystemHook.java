@@ -326,7 +326,8 @@ final class SystemHook {
                         if (!XposedEntry.enabled(c)) return;
                         if (!isTrustedSender(this)) return;
                         if (intent != null && Transport.ACTION_REQ_INFO.equals(intent.getAction())) {
-                            sendPlayInfo(c, intent.getIntExtra(Transport.EXTRA_TAG, 0));
+                            sendPlayInfo(c, intent.getIntExtra(Transport.EXTRA_TAG, 0),
+                                    intent.getBooleanExtra(Transport.EXTRA_WANT_ART, false));
                             return;
                         }
                         String cmd = intent != null ? intent.getStringExtra(Transport.EXTRA_CMD) : null;
@@ -452,6 +453,11 @@ final class SystemHook {
     private static volatile byte[] sArtBytes;
 
     private static void sendPlayInfo(Context c, int tag) {
+        sendPlayInfo(c, tag, false);
+    }
+
+    /** wantArt=true：请求方没有封面缓存（负一屏进程刚重启等），这次强制带封面字节。 */
+    private static void sendPlayInfo(Context c, int tag, boolean wantArt) {
         try {
             android.media.session.MediaController mc = findController();
             if (mc == null) {
@@ -498,7 +504,7 @@ final class SystemHook {
                 sLastArtist = a0;
                 sLastDur = dur0;
                 artKey = (t0 == null ? "" : t0) + "|" + (a0 == null ? "" : a0);
-                artChanged = !artKey.equals(sArtKey);
+                artChanged = !artKey.equals(sArtKey) || wantArt;
                 if (artChanged) {
                     android.graphics.Bitmap art = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_ART);
                     if (art == null) art = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_ALBUM_ART);
@@ -515,7 +521,9 @@ final class SystemHook {
                             Logs.d(TAG, "REQ_INFO art compress failed: " + t);
                         }
                     }
-                    sArtKey = artKey;
+                    // 只有真的拿到封面才记 sArtKey：否则这首歌第一次带 metadata 时还没封面
+                    // （如刚起播/元数据未加载完），以后也不会再重试 → 封面永远没了。
+                    if (sArtBytes != null) sArtKey = artKey;
                 }
                 String cover = "fkmedia://cover/" + (t0 == null ? "" : t0) + "/" + (a0 == null ? "" : a0);
                 out.putExtra(Transport.EXTRA_COVER, cover);

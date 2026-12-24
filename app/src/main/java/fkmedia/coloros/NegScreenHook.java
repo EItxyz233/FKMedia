@@ -304,6 +304,12 @@ final class NegScreenHook {
             String cover = it.getStringExtra(Transport.EXTRA_COVER);
             byte[] art = it.getByteArrayExtra(Transport.EXTRA_ART);
             if (art != null && art.length > 0) saveCover(art, cover);
+            else if (cover != null && !cover.isEmpty()) {
+                // 这次 INFO 没带封面字节（进度刷新不带图）。如果本地还没有这张图
+                // （刚重启的负一屏、或这首歌的封面之前没拿到），就让 system_server 强制补发一次。
+                String k = md5(cover);
+                if (!sCovers.containsKey(k)) wantArt(cover, k);
+            }
             // 原厂 y90.c$a.call() 会用 OkHttp 按 URL 下载封面（不是 http/https 直接抛异常），
             // 所以给它的 coverUrl 要是 http: 我们自己起个 127.0.0.1 的小服务把封面吐出去，
             // 下载/缓存/解码/模糊背景全部由原厂完成。
@@ -442,6 +448,32 @@ final class NegScreenHook {
         out.write(body);
         out.flush();
         Logs.d(TAG, "neg cover http 200 " + key + " " + body.length + "B");
+    }
+
+    /** 上次请求补发封面的时间（按 coverUrl），避免每次都发 REQ_INFO。 */
+    private static final java.util.Map<String, Long> sWantAt =
+            new java.util.concurrent.ConcurrentHashMap<String, Long>();
+
+    /** 每首歌最多补几次（歌本身就没封面时，别一直每 3 秒发 REQ_INFO）。 */
+    private static final java.util.Map<String, Integer> sWantCount =
+            new java.util.concurrent.ConcurrentHashMap<String, Integer>();
+
+    private static void wantArt(String coverUrl, String key) {
+        try {
+            Context c = sCtx != null ? sCtx : appContext();
+            if (c == null) return;
+            long now = SystemClock.elapsedRealtime();
+            Long last = sWantAt.get(key);
+            if (last != null && now - last < 3000) return;
+            Integer n = sWantCount.get(key);
+            if (n != null && n >= 3) return;
+            sWantAt.put(key, now);
+            sWantCount.put(key, n == null ? 1 : n + 1);
+            Transport.reqInfo(c, SID, true);
+            Logs.i(TAG, "neg cover missing -> req INFO with art");
+        } catch (Throwable t) {
+            Logs.d(TAG, "wantArt failed: " + t);
+        }
     }
 
     private static void saveCover(byte[] art, String coverUrl) {
