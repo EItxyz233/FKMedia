@@ -271,10 +271,25 @@ final class SystemHook {
         }
     }
 
+    /** 上一次已推给负一屏的 (state|title|artist)：只在这些真变了才推（进度刷新不推）。 */
+    private static volatile String sPushedKey;
+
     private static void pushInfoAsync() {
         try {
             Context c = systemContext();
             if (c == null) return;
+            // 息屏放歌时节流：media3 在播放中会每秒更新一次 PlaybackState（只有 position 变、state 不变）。
+            // 这种情况不推 —— 负一屏可见时会自己按 REQ_INFO 轮询进度；只有换歌 / 播放状态变化才推。
+            android.media.session.MediaController mc = findController();
+            if (mc != null) {
+                android.media.MediaMetadata m = mc.getMetadata();
+                android.media.session.PlaybackState ps = mc.getPlaybackState();
+                String key = (ps == null ? 0 : ps.getState())
+                        + "|" + (m == null ? null : m.getString(android.media.MediaMetadata.METADATA_KEY_TITLE))
+                        + "|" + (m == null ? null : m.getString(android.media.MediaMetadata.METADATA_KEY_ARTIST));
+                if (key.equals(sPushedKey)) return;
+                sPushedKey = key;
+            }
             sendPlayInfo(c, -1);
         } catch (Throwable ignored) { }
     }
