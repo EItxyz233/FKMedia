@@ -63,8 +63,7 @@ fun SettingsPage(onOpenAbout: () -> Unit) {
         overlays = {
             OverlayDialog(
                 show = showRestartDialog,
-                title = "重启作用域",
-                summary = "是否重启定义域",
+                title = "是否重启作用域",
                 onDismissRequest = { showRestartDialog = false },
             ) {
                 DialogButtonBar(
