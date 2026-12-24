@@ -9,6 +9,7 @@ ColorOS 媒体控制增强的 LSPosed 模块：让小布助手与控制中心能
 - **通用动作**：播放/暂停/切歌走 `MediaController.TransportControls`（与系统媒体键同一路径，对任意播放器通用）。
 - **负一屏超音乐**：把 FKMedia 作为音源接入负一屏「超音乐」卡片（音源、按钮、进度、封面）。
 - **音乐聚合卡**：让 UMS 认为白名单音乐 App 已安装，删了这些 App 后桌面/负一屏的「音乐聚合卡」仍然显示。
+- **重启作用域**：设置页右上角按钮，确认后用 root 一键重启作用域内的应用（MeiloX、小布、负一屏、UMS）。
 - **设置页 GUI**：总开关、控制中心唤醒、小布助手、负一屏超音乐、音乐聚合卡、日志等级（普通/调试），关于页。
 
 ## 环境
@@ -16,6 +17,7 @@ ColorOS 媒体控制增强的 LSPosed 模块：让小布助手与控制中心能
 - OnePlus / OPPO 设备，ColorOS 17（Android 17 API 37），LSPosed（libxposed API 102）。
 - 不需要额外权限：设置页的开关存在模块自己的 SharedPreferences 里，hook 侧通过 libxposed 的
   `XposedInterface.getRemotePreferences()` 读取（LSPosed 提供的跨进程配置通道）。
+- 「重启作用域」需要设备已 root（KSU / Magisk 的 `su`）；没有 `su` 时点确定会提示「无su权限」。
 
 ## 作用域（LSPosed）
 
@@ -32,7 +34,7 @@ ColorOS 媒体控制增强的 LSPosed 模块：让小布助手与控制中心能
 
 - **音源列表**：hook `MusicSourceKt.getMusicSourceListFromPluginData` / `MusicDataManager.getMusicSourceList`，
   追加一个 `FKMedia` 音源（图标换成模块自己的应用图标）；`getActiveMusicSource` 只在你选中的源就是
-  FKMedia 时才接管（选了别的源不会被强行切回）。
+  FKMedia 时才接管（选了别的源不会被强行切回）。开关关掉后会把 FKMedia 从缓存列表里移除。
 - **控制按钮**：hook `compose.f.e(sid)`，sid=99 时返回一个 `r90.b` 代理控制器，按原厂 `r90.b` 的语义映射：
   `next()`→下一首、`d()`→上一首、`pause()`→暂停、`g()`→播放/暂停切换、`b()`→爱心（走 MeiloX 的
   「喜欢这首歌」自定义动作）、`e()`/`h()`→请求播放信息。动作统一走 system_server 的 CTRL 广播
@@ -41,9 +43,11 @@ ColorOS 媒体控制增强的 LSPosed 模块：让小布助手与控制中心能
   构造 `MusicEvent`（PlaySongChanged / PlayStateChanged，事件码 0xa / 0xc）和
   `MusicDataResult$SongTime`（数据码 0x100）分发给原厂的 observer，进度条随之刷新；
   同时监听 `MediaController.Callback`，切歌/状态变化时立刻推（不用等负一屏的轮询）。
+  推送只在换歌或播放状态变化时发出，纯进度变化不推（负一屏可见时自己轮询），息屏放歌不额外广播。
 - **封面**：MeiloX 的 MediaMetadata 带 512x512 的封面 Bitmap。负一屏的封面加载器（`y90.c$a.call`）
   只会按 http(s) URL 用 OkHttp 下载，所以模块在负一屏进程内起了一个只监听 `127.0.0.1:48765` 的
   小 HTTP 服务提供封面 JPEG，把 `Song.coverUrl` 指向它；下载、缓存、解码、高斯模糊背景全部走原厂流程。
+  封面只在换歌时压缩一次，进度刷新不重复带图。
 - **唤醒时机**：滑进负一屏（或切歌）时若 MeiloX 没有会话，不会唤醒它（暂停的歌不会被重新播起来）；
   只有点了卡片上的按钮（CTRL 指令）才会拉起播放器并起播。
 
@@ -82,8 +86,9 @@ app/src/main/java/fkmedia/coloros/
   XiaobuHook.java      小布助手（n80.b.m 控制器选择）代理控制器
   NegScreenHook.java   负一屏超音乐卡片（音源/按钮/进度/封面 HTTP）
   UmsHook.java         UMS 卡片平台（appLimit 里的 localApp 判定）
+  ScopeRestart.kt      一键重启作用域（root）
   Transport.java       动作传输（CTRL 广播 / ACTION_RESUME）
-  Config.java          Settings.Secure 配置读写
+  Config.java          SharedPreferences 配置读写
   Logs.java            日志（普通 / 调试两级）
   ui/                  Compose 设置页（COUI 17 风格，源自 COUI coui-app skill scaffold，Apache-2.0）
 ```
