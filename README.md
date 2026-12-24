@@ -7,24 +7,22 @@ ColorOS 媒体控制增强的 LSPosed 模块：让小布助手与控制中心能
 - **控制中心唤醒**：媒体中心在无后台会话时按播放，能拉起播放器并续播。
 - **小布助手**：语音「下一首 / 暂停 / 播放 / 上一首」可控制播放器。
 - **通用动作**：播放/暂停/切歌走 `MediaController.TransportControls`（与系统媒体键同一路径，对任意播放器通用）。
-- **负一屏超音乐**：把 FKMedia 作为音源接入负一屏「超音乐」卡片（音源、按钮、进度、封面）。
+- **负一屏音乐卡片**：把 FKMedia 作为音源接入负一屏音乐卡片（音源、按钮、进度、封面）。
 - **音乐聚合卡**：让 UMS 认为白名单音乐 App 已安装，删了这些 App 后桌面/负一屏的「音乐聚合卡」仍然显示。
 - **重启作用域**：设置页右上角按钮，确认后用 root 一键重启作用域内的应用（MeiloX、小布、负一屏、UMS）。
 - **设置页 GUI**：总开关、控制中心唤醒、小布助手、负一屏超音乐、音乐聚合卡、日志等级（普通/调试），关于页。
 
 ## 环境
 
-- OnePlus / OPPO 设备，ColorOS 17（Android 17 API 37），LSPosed（libxposed API 102）。
-- 不需要额外权限：设置页的开关存在模块自己的 SharedPreferences 里，hook 侧通过 libxposed 的
-  `XposedInterface.getRemotePreferences()` 读取（LSPosed 提供的跨进程配置通道）。
-- 「重启作用域」需要设备已 root（KSU / Magisk 的 `su`）；没有 `su` 时点确定会提示「无su权限」。
+- OnePlus / OPPO 设备，ColorOS 17（Android 17 API 37），LSPosed（libxposed API 102）
+- 「重启作用域」需要设备已 root（KSU / Magisk 的 `su`）
 
 ## 作用域（LSPosed）
 
 - `com.neoruaa.meilox`（目标播放器）
 - `system`
 - `com.heytap.speechassist`（小布助手）
-- `com.coloros.assistantscreen`（负一屏「超音乐」卡片：音源列表里显示 FKMedia，图标用模块图标）
+- `com.coloros.assistantscreen`（负一屏）
 - `com.oplus.pantanal.ums`（卡片平台 UMS：「音乐聚合卡」的显示条件）
 
 ## 负一屏（超音乐卡片）
@@ -33,7 +31,7 @@ ColorOS 媒体控制增强的 LSPosed 模块：让小布助手与控制中心能
 本模块把 `FKMedia` 作为第 sid=99 的「合法音源」接进去：
 
 - **音源列表**：hook `MusicSourceKt.getMusicSourceListFromPluginData` / `MusicDataManager.getMusicSourceList`，
-  追加一个 `FKMedia` 音源（图标换成模块自己的应用图标）；`getActiveMusicSource` 只在你选中的源就是
+  追加一个 `FKMedia` 音源；`getActiveMusicSource` 只在你选中的源就是
   FKMedia 时才接管（选了别的源不会被强行切回）。开关关掉后会把 FKMedia 从缓存列表里移除。
 - **控制按钮**：hook `compose.f.e(sid)`，sid=99 时返回一个 `r90.b` 代理控制器，按原厂 `r90.b` 的语义映射：
   `next()`→下一首、`d()`→上一首、`pause()`→暂停、`g()`→播放/暂停切换、`b()`→爱心（走 MeiloX 的
