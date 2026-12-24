@@ -387,6 +387,21 @@ final class SystemHook {
 
 
     /**
+     * 上一次成功读到的播放信息快照：没会话时用它回一条「暂停态」的 INFO，
+     * 让负一屏仍显示卡片（歌名/封面/播放键），用户点按钮才会走 CTRL 去唤醒。
+     * 只在内存里（不落盘、不发额外广播）；记住后若 6 小时没有新的播放信息就丢弃，
+     * 把“没会话”恢复成原厂那种空状态。
+     */
+    private static volatile String sLastTitle, sLastArtist, sLastCover;
+    private static volatile long sLastDur, sLastAt;
+    private static final long SNAPSHOT_TTL_MS = 6 * 60 * 60 * 1000L;
+
+    private static boolean snapshotValid() {
+        return (sLastTitle != null || sLastArtist != null)
+                && System.currentTimeMillis() - sLastAt < SNAPSHOT_TTL_MS;
+    }
+
+    /**
      * 负一屏要当前播放信息（REQ_INFO）时：用我们手里的 MediaController（通用 MediaSession 接口）
      * 读 metadata/state，回一条 INFO 广播（携带 tag 原样带回）。负一屏那边据此构造 MusicEvent。
      */
@@ -394,10 +409,27 @@ final class SystemHook {
         try {
             android.media.session.MediaController mc = findController();
             if (mc == null) {
-                // 没 controller = 播放器没会话（被杀 / 暂停后撤了会话）。这里**不**唤醒：
-                // REQ_INFO 是负一屏周期来问的（滑进负一屏就会问），唤醒会把暂停的歌播起来。
-                // 唤醒只在用户点按钮时做（CTRL 指令的 no-controller 分支 → wakeTarget）。
-                Logs.d(TAG, "REQ_INFO: no controller -> skip (no wake)");
+                // 没 controller = 播放器没会话（被杀 / 暂停后撤了会话）。这里**不**唤醒
+                // （REQ_INFO 是负一屏周期来问的，唤醒会把暂停的歌播起来）。
+                // 但回一条「上次的快照 + 暂停态」：负一屏卡片仍有内容/播放键，
+                // 用户点播放键 → 负一屏发 CTRL → CTRL 的 no-controller 分支才 wakeTarget。
+                if (snapshotValid()) {
+                    Intent out = new Intent(Transport.ACTION_INFO);
+                    out.putExtra(Transport.EXTRA_TAG, tag);
+                    out.putExtra(Transport.EXTRA_TITLE, sLastTitle);
+                    out.putExtra(Transport.EXTRA_ARTIST, sLastArtist);
+                    out.putExtra(Transport.EXTRA_DURATION, sLastDur);
+                    out.putExtra(Transport.EXTRA_POSITION, 0L);
+                    out.putExtra(Transport.EXTRA_STATE,
+                            android.media.session.PlaybackState.STATE_PAUSED);
+                    // 快照只带封面 URL（几十字节），不带 JPEG 字节 —— 负一屏按 URL 缓存过封面，
+                    // 不用每次都再广播几十 KB 的图（省电）。
+                    if (sLastCover != null) out.putExtra(Transport.EXTRA_COVER, sLastCover);
+                    c.sendBroadcast(out);
+                    Logs.d(TAG, "REQ_INFO: no controller -> cached snapshot (paused)");
+                } else {
+                    Logs.d(TAG, "REQ_INFO: no controller -> skip (no wake, no cache)");
+                }
                 return;
             }
             android.media.MediaMetadata m = mc.getMetadata();
@@ -405,9 +437,15 @@ final class SystemHook {
             Intent out = new Intent(Transport.ACTION_INFO);
             out.putExtra(Transport.EXTRA_TAG, tag);
             if (m != null) {
-                out.putExtra(Transport.EXTRA_TITLE, m.getString(android.media.MediaMetadata.METADATA_KEY_TITLE));
-                out.putExtra(Transport.EXTRA_ARTIST, m.getString(android.media.MediaMetadata.METADATA_KEY_ARTIST));
+                String t0 = m.getString(android.media.MediaMetadata.METADATA_KEY_TITLE);
+                String a0 = m.getString(android.media.MediaMetadata.METADATA_KEY_ARTIST);
+                out.putExtra(Transport.EXTRA_TITLE, t0);
+                out.putExtra(Transport.EXTRA_ARTIST, a0);
                 out.putExtra(Transport.EXTRA_DURATION, m.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION));
+                sLastTitle = t0;
+                sLastArtist = a0;
+                sLastDur = m.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION);
+                sLastAt = System.currentTimeMillis();
                 android.graphics.Bitmap art = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_ART);
                 if (art == null) art = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_ALBUM_ART);
                 if (art == null) art = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_DISPLAY_ICON);
@@ -418,10 +456,9 @@ final class SystemHook {
                         java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
                         art.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, bo);
                         out.putExtra(Transport.EXTRA_ART, bo.toByteArray());
-                        String t0 = m.getString(android.media.MediaMetadata.METADATA_KEY_TITLE);
-                        String a0 = m.getString(android.media.MediaMetadata.METADATA_KEY_ARTIST);
-                        out.putExtra(Transport.EXTRA_COVER,
-                                "fkmedia://cover/" + (t0 == null ? "" : t0) + "/" + (a0 == null ? "" : a0));
+                        String cover = "fkmedia://cover/" + (t0 == null ? "" : t0) + "/" + (a0 == null ? "" : a0);
+                        out.putExtra(Transport.EXTRA_COVER, cover);
+                        sLastCover = cover;
                     } catch (Throwable t) {
                         Logs.d(TAG, "REQ_INFO art compress failed: " + t);
                     }
