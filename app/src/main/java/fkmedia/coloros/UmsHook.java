@@ -15,9 +15,10 @@ import io.github.libxposed.api.XposedInterface.Hooker;
  * 条件里是 5 个音乐 App（QQ/网易云/酷狗/酷我/音乐）的「localApp 已安装」，任一满足才行。
  * 我们的 FKMedia 不在那个名单里 —— 所以白名单的 App 全删了卡就没了。
  *
- * 这里 hook 条件判断函数 AppLimitUtil.e(Limit, int)：
- * 当条件是 localApp 且 ext 属于那几个音乐包时，直接算满足（当作"装了"）。
- * 不改数据库，也不去动 App 包名。
+ * 这里 hook AppLimitUtil 的 Limit 判断：当条件是 localApp 且 ext 属于那几个音乐包时，
+ * 直接算满足（当作"装了"）。不改数据库，也不去动 App 包名。
+ *   - d(Limit)      —— 老路径（CloudCardConfigStore）
+ *   - e(Limit,int)  —— 带版本 int 的路径
  */
 final class UmsHook {
     private static final String TAG = "FKMedia";
@@ -31,7 +32,8 @@ final class UmsHook {
     private UmsHook() {}
 
     static void install(XposedEntry mod, ClassLoader cl, List<HookHandle> handles) {
-        hookAppLimit(mod, cl, handles);
+        hookLimit(mod, cl, handles, "d", 1);
+        hookLimit(mod, cl, handles, "e", 2);
         Logs.i(TAG, "ums: hooks installed (" + handles.size() + ")");
     }
 
@@ -41,18 +43,22 @@ final class UmsHook {
         return false;
     }
 
-    private static void hookAppLimit(XposedEntry mod, final ClassLoader cl, List<HookHandle> handles) {
+    private static void hookLimit(final XposedEntry mod, final ClassLoader cl,
+                                  List<HookHandle> handles, String name, int argc) {
         try {
             Class<?> util = Class.forName(
                     "com.oplus.ums.card.configuration.repository.local.impl.AppLimitUtil", false, cl);
-            Method e = null;
+            Method target = null;
             for (Method m : util.getDeclaredMethods()) {
-                if ("e".equals(m.getName()) && m.getParameterCount() == 2
-                        && m.getParameterTypes()[1] == int.class) { e = m; break; }
+                if (name.equals(m.getName()) && m.getParameterCount() == argc
+                        && m.getParameterTypes()[0].getName()
+                                .equals("com.oplus.ums.card.configuration.data.entity.Limit")) {
+                    target = m; break;
+                }
             }
-            if (e == null) { Logs.w(TAG, "ums: AppLimitUtil.e not found"); return; }
-            e.setAccessible(true);
-            handles.add(mod.hook(e).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(new Hooker() {
+            if (target == null) { Logs.w(TAG, "ums: AppLimitUtil." + name + " not found"); return; }
+            target.setAccessible(true);
+            handles.add(mod.hook(target).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(new Hooker() {
                 @Override
                 public Object intercept(Chain chain) throws Throwable {
                     try {
@@ -60,16 +66,16 @@ final class UmsHook {
                         String key = (String) limit.getClass().getMethod("getKey").invoke(limit);
                         String ext = (String) limit.getClass().getMethod("getExt").invoke(limit);
                         if ("localApp".equals(key) && isMusicPkg(ext)) {
-                            Logs.d(TAG, "ums: appLimit localApp(" + ext + ") -> true");
+                            Logs.i(TAG, "ums: appLimit localApp(" + ext + ") -> true");
                             return Boolean.TRUE;
                         }
                     } catch (Throwable ignored) { }
                     return chain.proceed();
                 }
             }));
-            Logs.i(TAG, "ums: hooked AppLimitUtil.e");
+            Logs.i(TAG, "ums: hooked AppLimitUtil." + name);
         } catch (Throwable t) {
-            Logs.w(TAG, "ums: hook AppLimitUtil.e failed: " + t);
+            Logs.w(TAG, "ums: hook AppLimitUtil." + name + " failed: " + t);
         }
     }
 }
