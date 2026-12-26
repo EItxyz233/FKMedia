@@ -7,9 +7,9 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
-// 发布签名：keystore 与密码放在仓库根目录的 keystore.properties（不入库）。
-// 没有这个文件（例如 CI 或别人克隆）就跳过签名，仍可出 unsigned 包。
-val keystorePropsFile = rootProject.file("keystore.properties")
+// 发布签名：keystore 与密码放 SD 卡隐私目录 /storage/emulated/0/ETA签名/（不入库）。
+// 找不到就跳过签名，仍可出 unsigned 包。
+val keystorePropsFile = file("/storage/emulated/0/ETA签名/keystore.properties")
 val keystoreProps = Properties().also { p ->
     if (keystorePropsFile.exists()) keystorePropsFile.inputStream().use { p.load(it) }
 }
@@ -21,7 +21,8 @@ android {
     signingConfigs {
         if (keystorePropsFile.exists()) {
             create("release") {
-                storeFile = rootProject.file(keystoreProps.getProperty("storeFile"))
+                // 相对路径相对 keystore.properties 所在目录解析（即 /storage/emulated/0/ETA签名/）
+                storeFile = file(keystorePropsFile.parentFile.resolve(keystoreProps.getProperty("storeFile")))
                 storePassword = keystoreProps.getProperty("storePassword")
                 keyAlias = keystoreProps.getProperty("keyAlias")
                 keyPassword = keystoreProps.getProperty("keyPassword")
