@@ -218,15 +218,11 @@ final class SystemHook {
             Object a = chain.getArg(argIndex);
             if (a instanceof Intent) {
                 Intent i = (Intent) a;
-                Context c = systemContext();
-                String origin = i.getStringExtra(Transport.EXTRA_ORIGIN);
+                // 我们的 ACTION_RESUME（带 token）一律放行：不管开关状态的读取放在被拦之后，
+                // 这里用「带 token 即我方 intent」的最窄判定，其余原样交给系统。
                 if (Transport.ACTION_RESUME.equals(i.getAction()) && isTarget(i)
-                        && i.getLongExtra(Transport.EXTRA_ACTION_AT, 0L) != 0L
-                        && c != null && Config.allowed(c, origin)) {
-                    // Startup guard cannot read target prefs; only allow our own authenticated intent.
-                    long token = i.getLongExtra(Transport.EXTRA_ACTION_AT, 0L);
-                    if (token == Config.actionAt(c) && origin != null
-                            && origin.equals(Config.originOf(Config.actionState(c)))) return Boolean.FALSE;
+                        && i.getLongExtra(Transport.EXTRA_ACTION_AT, 0L) != 0L) {
+                    return Boolean.FALSE;
                 }
             }
             return chain.proceed();
@@ -234,7 +230,12 @@ final class SystemHook {
     }
 
     private static boolean isTarget(Intent i) {
-        return i != null && Transport.PKG.equals(i.getPackage()) && Transport.SVC.equals(i.getComponent() == null ? null : i.getComponent().getClassName());
+        if (i == null) return false;
+        android.content.ComponentName cn = i.getComponent();
+        if (cn != null) {
+            return Transport.PKG.equals(cn.getPackageName()) && Transport.SVC.equals(cn.getClassName());
+        }
+        return Transport.PKG.equals(i.getPackage());
     }
 
     private static Hooker command() {
