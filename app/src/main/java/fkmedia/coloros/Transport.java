@@ -104,8 +104,12 @@ final class Transport {
                 if (!ownsClaimed) return null;
                 for (String a : allowed) if (a.equals(pkg)) return pkg;
             }
-            // Some system-context registrations omit the sender package. Android's
-            // shared platform UID owns the android package; this is not a caller extra.
+            // 有些注册（system context）的接收器拿不到 sender package —— 用 uid 反查包名兜底。
+            for (String owner : owners) {
+                if (owner == null) continue;
+                for (String a : allowed) if (a.equals(owner)) return owner;
+            }
+            // Android's shared platform UID owns the android package; this is not a caller extra.
             if (uid == 1000) {
                 if (pkg != null) return XposedEntry.SYSTEM.equals(pkg) ? XposedEntry.SYSTEM : null;
                 for (String owner : owners) if ("android".equals(owner)) return XposedEntry.SYSTEM;

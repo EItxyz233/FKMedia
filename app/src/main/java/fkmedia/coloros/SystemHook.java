@@ -426,7 +426,8 @@ final class SystemHook {
             } else if (Transport.CMD_TOGGLE.equals(cmd)) {
                 if (state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING) {
                     cancelOnUserAction(c, 2); mc.getTransportControls().pause();
-                } else if (state == PlaybackState.STATE_PAUSED || state == PlaybackState.STATE_STOPPED) {
+                } else {
+                    // 暂停/停止/空闲/连接中：负一屏的播放键就是 toggle，都要能起播
                     cancelOnUserAction(c, 1); mc.getTransportControls().play();
                 }
             } else if (Transport.CMD_FAVOR.equals(cmd)) {
@@ -445,8 +446,8 @@ final class SystemHook {
             }
             return;
         }
-        if (Transport.CMD_PLAY.equals(cmd)) wakeTarget(c, origin);
-        // No session: only an explicit play can cold-start. Toggle/pause/seek/favor never do.
+                // 无会话（播放器被杀）时：播放与切换（负一屏的播放键）可冷启；暂停/切歌/收藏不唤醒。
+        if (Transport.CMD_PLAY.equals(cmd) || Transport.CMD_TOGGLE.equals(cmd)) wakeTarget(c, origin);
     }
 
     /* A media action revokes any in-flight cold-start request via a single monotonic token. */
