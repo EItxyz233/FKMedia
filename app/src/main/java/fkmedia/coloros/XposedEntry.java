@@ -172,22 +172,27 @@ public final class XposedEntry extends XposedModule {
                         Object service = chain.getThisObject();
                         if (!(service instanceof Context) || intent == null
                                 || !Transport.ACTION_RESUME.equals(intent.getAction())) return chain.proceed();
-                        ResumeTask task = null;
-                        try {
-                            task = prepare((Context) service, intent);
-                            if (task != null) task.observePlayer();
-                        } catch (Throwable t) {
-                            Logs.d(TAG, "prepare resume: " + t);
-                        }
-                        // media3 依赖原 onStartCommand 转前台。无论请求是否有效都只调用一次。
+                        // media3 的 onStartCommand 必须在主线程上尽快跑到 super.onStartCommand 里
+                        // 调用 startForeground：否则系统会以 "startForegroundService() did not then call
+                        // Service.startForeground()" 判 ANR 并杀掉进程。
+                        // 所以「先 chain.proceed()，做完宿主的事再 prepare()（只记任务/排调度）」。
                         boolean completed = false;
+                        Object result = null;
                         try {
-                            Object result = chain.proceed();
+                            result = chain.proceed();
                             completed = true;
-                            return result;
                         } finally {
-                            if (task != null) task.afterStart(completed);
+                            try {
+                                ResumeTask task = prepare((Context) service, intent);
+                                if (task != null) {
+                                    task.observePlayer();
+                                    task.afterStart(completed);
+                                }
+                            } catch (Throwable t) {
+                                Logs.d(TAG, "prepare resume: " + t);
+                            }
                         }
+                        return result;
                     }
                 }));
         Logs.i(TAG, "hooked " + Transport.SVC + ".onStartCommand/onDestroy");
