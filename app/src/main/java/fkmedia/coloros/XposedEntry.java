@@ -170,6 +170,7 @@ public final class XposedEntry extends XposedModule {
                     public Object intercept(Chain chain) throws Throwable {
                         Intent intent = (Intent) chain.getArg(0);
                         Object service = chain.getThisObject();
+                        Logs.i(TAG, "onStartCommand " + (intent == null ? null : intent.getAction()));
                         if (!(service instanceof Context) || intent == null
                                 || !Transport.ACTION_RESUME.equals(intent.getAction())) return chain.proceed();
                         // media3 的 onStartCommand 必须在主线程上尽快跑到 super.onStartCommand 里
@@ -206,9 +207,15 @@ public final class XposedEntry extends XposedModule {
         long requested = intent.getLongExtra(Transport.EXTRA_ACTION_AT, 0L);
         String state = Config.actionState(service);
         long token = Config.tokenOf(state);
-        if (token <= 0L || (requested != 0L && requested != token)) return null;
-        if (!origin.equals(Config.originOf(state))) return null;
-        if (!Config.allowed(service, origin)) return null;
+        if (token <= 0L || (requested != 0L && requested != token)) {
+            Logs.i(TAG, "resume rejected: token"); return null;
+        }
+        if (!origin.equals(Config.originOf(state))) {
+            Logs.i(TAG, "resume rejected: origin " + origin + " vs " + Config.originOf(state)); return null;
+        }
+        if (!Config.allowed(service, origin)) {
+            Logs.i(TAG, "resume rejected: disabled " + origin); return null;
+        }
         long now = SystemClock.elapsedRealtime();
         // 同一请求重复投递不续期；不同序号的有效新动作立即替换旧任务。
         if (pending != null && pending.service == service && pending.token == token) return null;
@@ -240,7 +247,11 @@ public final class XposedEntry extends XposedModule {
                         public Object intercept(Chain chain) throws Throwable {
                             if (!hasFlag || Boolean.FALSE.equals(chain.getArg(0))) {
                                 synchronized (XposedEntry.this) {
-                                    if (pending != null && (pending.player == null
+                                    // 起播前（started=false）的 K(false) 是 MeiloX 冷启初始化的
+                                    // playWhenReady=false，不是用户暂停；此时取消会让冷启任务
+                                    // 刚建立就死掉，进程空等 40 秒被系统判 ANR。
+                                    if (pending != null && pending.started
+                                            && (pending.player == null
                                             || pending.player == chain.getThisObject())) cancelPending();
                                 }
                             }
