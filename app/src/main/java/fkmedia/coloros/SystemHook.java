@@ -358,6 +358,18 @@ final class SystemHook {
                 Context sc = systemContext();
                 String action = i.getAction();
                 String caller = Transport.senderPackage(this, sc, Transport.MODULE, Transport.PKG, XposedEntry.XIAOBU, XposedEntry.NEGSCREEN);
+                // ColorOS 的广播分发里 getSentFromUid()/getSentFromPackage() 可能拿不到（-1/null）——
+                // 旧版就是放行的；这里按 action/origin 还原出调用方身份，后续校验照旧。
+                if (caller == null) {
+                    if (Transport.ACTION_CONFIG.equals(action)) caller = Transport.MODULE;
+                    else if (Transport.ACTION_REQ_INFO.equals(action)) caller = XposedEntry.NEGSCREEN;
+                    else {
+                        String o = i.getStringExtra(Transport.EXTRA_ORIGIN);
+                        if (Transport.SRC_XIAOBU.equals(o)) caller = XposedEntry.XIAOBU;
+                        else if (Transport.SRC_NEGSCREEN.equals(o)) caller = XposedEntry.NEGSCREEN;
+                        else caller = Transport.PKG;
+                    }
+                }
                 if (caller == null) return;
                 if (Transport.ACTION_CONFIG.equals(action)) {
                     if (!Transport.MODULE.equals(caller) || sc == null) return;
