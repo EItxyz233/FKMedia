@@ -2,46 +2,44 @@ package fkmedia.coloros;
 
 import android.content.Context;
 import android.content.Intent;
+import android.os.Build;
+import android.os.SystemClock;
 
 /**
- * 播放器动作的传输层（唯一入口）。
- *
- * 两类请求：
- *  1) 唤醒/起播：给 MeiloX 的 MusicService 发 ACTION_RESUME（startForegroundService）
- *     —— ColorOS 无会话时，系统只会走"历史白名单"去拉起应用，所以这一段是 MeiloX 专属的。
- *  2) 具体动作（play/pause/next/prev）：发广播 CTRL 给 system_server 的接收器，
- *     由它用标准 android.media.session.MediaController.TransportControls 执行
- *     —— 和系统媒体按键/控制中心同一条路，对任何播放器通用。
+ * Broadcast protocol between FKMedia's scoped processes and system_server.
+ * Submission != remote execution.  New receivers use explicit package delivery
+ * and validate the sender; legacy senders remain accepted where required.
  */
 final class Transport {
-    /** 目前的目标播放器（换播放器主要改这里 + SystemHook 的 controller 选择） */
     static final String PKG = "com.neoruaa.meilox";
     static final String SVC = "com.ljyh.mei.playback.MusicService";
-    /** 唤醒/起播（MeiloX 专属） */
     static final String ACTION_RESUME = "com.ljyh.mei.action.MEILOXBTN_RESUME";
-    /** system_server 侧的统一动作广播 */
     static final String ACTION_CTRL = "fkmedia.coloros.CTRL";
-    /** CTRL 的 extra 键：cmd = play|pause|next|prev */
-    static final String EXTRA_CMD = "cmd";
-
-    /** 请求当前播放信息（负一屏 → system_server）：system_server 读 MediaController 后回 INFO 广播 */
     static final String ACTION_REQ_INFO = "fkmedia.coloros.REQ_INFO";
-    /** 当前播放信息（system_server → 负一屏） */
     static final String ACTION_INFO = "fkmedia.coloros.INFO";
+    static final String ACTION_CONFIG = "fkmedia.coloros.CONFIG";
+    static final String EXTRA_CONFIG = "config";
+    static final String MODULE = "FKMedia.coloros";
+    static final String EXTRA_CMD = "cmd";
     static final String EXTRA_TITLE = "title";
     static final String EXTRA_ARTIST = "artist";
     static final String EXTRA_DURATION = "duration";
     static final String EXTRA_POSITION = "position";
     static final String EXTRA_STATE = "state";
-    /** 请求方（负一屏）的进程内标识，原样带回 */
     static final String EXTRA_TAG = "tag";
-    /** 封面：JPEG 字节（MediaMetadata 的 ART Bitmap 压缩后） */
     static final String EXTRA_ART = "art";
-    /** 封面 URL（负一屏 Song.coverUrl 用，稳定值，名字里带歌曲标题以便换歌后刷新） */
     static final String EXTRA_COVER = "cover";
-    /** 请求方没拿到封面（比如负一屏进程刚重启、内存里的封面表是空的）→ 让 system_server 这次强制带 art */
     static final String EXTRA_WANT_ART = "want_art";
-
+    static final String EXTRA_ORIGIN = "origin";
+    static final String EXTRA_ACTION_AT = "action_at";
+    static final String EXTRA_SEQ = "seq";
+    static final String EXTRA_LIVE = "live";
+    static final String EXTRA_TRACK = "track";
+    /** Maximum accepted JPEG payload, well below Binder's transaction limit. */
+    static final int MAX_ART = 384 * 1024;
+    static final String SRC_CTRL = "ctrl";
+    static final String SRC_XIAOBU = "xiaobu";
+    static final String SRC_NEGSCREEN = "negscreen";
     static final String CMD_PLAY = "play";
     static final String CMD_PAUSE = "pause";
     static final String CMD_NEXT = "next";
@@ -51,27 +49,93 @@ final class Transport {
 
     private Transport() {}
 
-    /** 请求当前播放信息（负一屏 → system_server；system_server 读 MediaController 后回 INFO）。 */
-    static void reqInfo(Context ctx, int tag) {
-        reqInfo(ctx, tag, false);
+    static boolean knownCommand(String cmd) {
+        return CMD_PLAY.equals(cmd) || CMD_PAUSE.equals(cmd) || CMD_NEXT.equals(cmd)
+                || CMD_PREV.equals(cmd) || CMD_TOGGLE.equals(cmd) || CMD_FAVOR.equals(cmd);
     }
 
-    /** wantArt=true：请求方没缓存到封面，要求这次 INFO 一定带封面字节。 */
-    static void reqInfo(Context ctx, int tag, boolean wantArt) {
+    static boolean reqInfo(Context ctx, int tag) { return reqInfo(ctx, tag, false); }
+
+    static boolean reqInfo(Context ctx, int tag, boolean wantArt) {
+        return reqInfo(ctx, tag, wantArt, SRC_NEGSCREEN);
+    }
+
+    static boolean reqInfo(Context ctx, int tag, boolean wantArt, String origin) {
+        if (ctx == null || !XposedEntry.NEGSCREEN.equals(origin)) return false;
         try {
             Intent i = new Intent(ACTION_REQ_INFO);
+            i.setPackage("android"); // system process's registered receiver
             i.putExtra(EXTRA_TAG, tag);
+            i.putExtra(EXTRA_ORIGIN, origin);
             if (wantArt) i.putExtra(EXTRA_WANT_ART, true);
             ctx.sendBroadcast(i);
-        } catch (Throwable ignored) { }
+            return true;
+        } catch (Throwable t) { return false; }
     }
 
-    /** 发一个动作请求（play/pause/next/prev）→ system_server → MediaController。 */
-    static void ctrl(Context ctx, String cmd) {
+    static boolean ctrl(Context ctx, String cmd) { return ctrl(ctx, cmd, SRC_CTRL); }
+
+    static boolean ctrl(Context ctx, String cmd, String origin) {
+        if (ctx == null || !knownCommand(cmd)) return false;
         try {
             Intent i = new Intent(ACTION_CTRL);
+            i.setPackage("android");
             i.putExtra(EXTRA_CMD, cmd);
+            if (origin != null) i.putExtra(EXTRA_ORIGIN, origin);
             ctx.sendBroadcast(i);
-        } catch (Throwable ignored) { }
+            return true;
+        } catch (Throwable t) { return false; }
+    }
+
+    /** Validate by kernel-attested UID and package ownership, not an extra. */
+    static String senderPackage(android.content.BroadcastReceiver receiver, Context context, String... allowed) {
+        if (receiver == null || context == null || Build.VERSION.SDK_INT < 34) return null;
+        try {
+            int uid = receiver.getSentFromUid();
+            String pkg = receiver.getSentFromPackage();
+            if (uid < 0) return null;
+            String[] owners;
+            try { owners = context.getPackageManager().getPackagesForUid(uid); }
+            catch (Throwable t) { return null; }
+            if (owners == null) return null;
+            boolean ownsClaimed = false;
+            for (String owner : owners) if (owner != null && owner.equals(pkg)) ownsClaimed = true;
+            if (pkg != null) {
+                if (!ownsClaimed) return null;
+                for (String a : allowed) if (a.equals(pkg)) return pkg;
+            }
+            // Some system-context registrations omit the sender package. Android's
+            // shared platform UID owns the android package; this is not a caller extra.
+            if (uid == 1000) {
+                if (pkg != null) return XposedEntry.SYSTEM.equals(pkg) ? XposedEntry.SYSTEM : null;
+                for (String owner : owners) if ("android".equals(owner)) return XposedEntry.SYSTEM;
+            }
+            return null;
+        } catch (Throwable t) { return null; }
+    }
+
+    static boolean fromSystem(android.content.BroadcastReceiver receiver, Context context) {
+        return XposedEntry.SYSTEM.equals(senderPackage(receiver, context, XposedEntry.SYSTEM));
+    }
+
+    /** GUI publishes its committed local snapshot to system_server hook. */
+    static boolean publishConfig(Context ctx, String encoded) {
+        if (ctx == null || encoded == null) return false;
+        try {
+            Intent i = new Intent(ACTION_CONFIG);
+            i.setPackage("android");
+            i.putExtra(EXTRA_CONFIG, encoded);
+            // The system_server hook, when installed, accepts this sender UID through AMS.
+            // An explicit receiver permission would require a new manifest permission;
+            // the receiver identifies caller by getSentFromUid and validates before use.
+            ctx.sendBroadcast(i);
+            return true;
+        } catch (Throwable t) { return false; }
+    }
+
+    static long freshToken() {
+        // Equality-only generation propagated by system_server; monotonic clock means
+        // this never relies on wall time or survives a reboot as an action identifier.
+        return SystemClock.elapsedRealtimeNanos();
     }
 }

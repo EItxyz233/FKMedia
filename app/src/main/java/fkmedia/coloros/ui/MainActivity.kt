@@ -10,6 +10,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.DisposableEffect
+import fkmedia.coloros.Config
 
 /**
  * FKMedia 设置页（COUI / ColorOS 17 风格）。
@@ -36,5 +37,11 @@ class MainActivity : ComponentActivity() {
             }
             App()
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Re-publish when returning to the UI in case system_server was not ready earlier.
+        Config.sendToSystem(this, Config.encode(this))
     }
 }

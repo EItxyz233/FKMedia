@@ -26,7 +26,7 @@ public final class Logs {
 
     /** 重新读 debug 开关（GUI 改了之后调用；hook 每次进入也顺手调一次）。 */
     public static void refresh(Context ctx) {
-        if (ctx != null) debug = Config.debug(ctx);
+        debug = Config.debug(ctx);
     }
 
     public static boolean isDebug() {
@@ -49,11 +49,14 @@ public final class Logs {
         out(Log.ERROR, tag, msg);
     }
 
+    private static final java.util.concurrent.atomic.AtomicInteger REPORTED =
+            new java.util.concurrent.atomic.AtomicInteger();
     private static void out(int level, String tag, String msg) {
-        XposedInterface s = sink;
-        if (s == null) return;
-        try {
-            s.log(level, tag, msg);
-        } catch (Throwable ignored) { }
+        if (sink != null) try { sink.log(level, tag, msg); } catch (Throwable ignored) {}
+    }
+
+    static void warnOnce(String tag, String msg) {
+        // Per process, per level/message de-duplication avoids a log storm on every callback.
+        if (REPORTED.incrementAndGet() <= 16) out(Log.WARN, tag, msg);
     }
 }

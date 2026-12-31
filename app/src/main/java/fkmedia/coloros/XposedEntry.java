@@ -4,176 +4,143 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
-import io.github.libxposed.api.XposedInterface.HookHandle;
-import io.github.libxposed.api.XposedModule;
-import io.github.libxposed.api.XposedModuleInterface;
 import io.github.libxposed.api.XposedInterface.Chain;
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
+import io.github.libxposed.api.XposedInterface.HookHandle;
 import io.github.libxposed.api.XposedInterface.Hooker;
+import io.github.libxposed.api.XposedModule;
+import io.github.libxposed.api.XposedModuleInterface;
 
-/**
- * 入口。三个作用域：
- *  - com.neoruaa.meilox：hook MusicService.onStartCommand，做「唤醒后起播」。
- *  - system：hook ColorOS 媒体中心"无会话时唤醒历史播放应用"的路径；
- *            以及 CTRL 接收器（用 MediaController.TransportControls 执行 play/pause/next/prev）。
- *  - com.heytap.speechassist：小布助手的音乐控制（XiaobuHook）。
- * 空闲时无常驻开销：不启动服务、不轮询、不持有 WakeLock。
- */
+/** 各作用域共用入口。只在 MusicService 收到唤醒请求后短时等待队列，无常驻轮询。 */
 public final class XposedEntry extends XposedModule {
     private static final String TAG = "FKMedia";
     static final String XIAOBU = "com.heytap.speechassist";
     static final String NEGSCREEN = "com.coloros.assistantscreen";
     static final String UMS = "com.oplus.pantanal.ums";
+    static final String SYSTEM = "android";
 
-    /** 等 MeiloX 的恢复协程把 PlaybackSnapshot 装回队列的最长时间 */
     private static final int WAIT_MS = 10000;
+    private static final int POLL_MS = 100;
+    private static final int REPLAY_MS = 250;
+    private static final int REPLAYS = 12;
 
     private final List<HookHandle> playerHooks = new ArrayList<HookHandle>();
-    private boolean systemHooked;
+    private final Set<Method> pauseHooks = new HashSet<Method>();
+    private String scopePackage;
+    private boolean retired;
+    private ResumeTask pending;
+    private long lastToken;
+    private long lastStart = -1500L;
 
     // ---------- 生命周期 ----------
 
     @Override
     public void onSystemServerStarting(XposedModuleInterface.SystemServerStartingParam param) {
-        Config.attach(this);
-        Logs.init(this, sysContext());
-        if (systemHooked) return;
-        systemHooked = true;
-        SystemHook.install(this, param.getClassLoader());
+        installSystem(sysContext(), param.getClassLoader());
+    }
+
+    private synchronized void installSystem(Context ctx, ClassLoader cl) {
+        if (retired) return;
+        Config.attach(this, ctx);
+        Logs.init(this, ctx);
+        // 由 SystemHook 管理实际安装状态；入口不能在找到系统服务之前就标记成功。
+        try {
+            SystemHook.install(this, cl);
+        } catch (Throwable t) {
+            Logs.e(TAG, "system hook failed: " + t);
+            uninstallHooks();
+        }
     }
 
     @Override
     public void onPackageReady(XposedModuleInterface.PackageReadyParam param) {
         String pkg = packageName(param);
-        if (pkg == null) return;
-        Config.attach(this);
-        Logs.init(this, appContext());
-        if (!playerHooks.isEmpty()) return;
+        if (pkg != null) installApp(pkg, appContext(), param.getClassLoader());
+    }
+
+    private synchronized void installApp(String pkg, Context ctx, ClassLoader cl) {
+        if (retired || cl == null || scopePackage != null) return;
+        if (!Transport.PKG.equals(pkg) && !XIAOBU.equals(pkg)
+                && !NEGSCREEN.equals(pkg) && !UMS.equals(pkg)) return;
+        Config.attach(this, ctx);
+        scopePackage = pkg;
+        Logs.init(this, ctx);
         try {
-            if (Transport.PKG.equals(pkg)) {
-                hookService(param.getClassLoader());
-            } else if (XIAOBU.equals(pkg)) {
-                XiaobuHook.install(this, param.getClassLoader(), playerHooks);
-            } else if (NEGSCREEN.equals(pkg)) {
-                NegScreenHook.install(this, param.getClassLoader(), playerHooks);
-            } else if (UMS.equals(pkg)) {
-                UmsHook.install(this, param.getClassLoader(), playerHooks);
-            }
+            if (Transport.PKG.equals(pkg)) hookService(cl);
+            else if (XIAOBU.equals(pkg)) XiaobuHook.install(this, cl, playerHooks);
+            else if (NEGSCREEN.equals(pkg)) NegScreenHook.install(this, cl, playerHooks);
+            else UmsHook.install(this, cl, playerHooks);
         } catch (Throwable t) {
             Logs.e(TAG, "hook failed: " + t);
+            // 半安装也要回滚，下一次回调才能重试。
+            uninstallHooks();
         }
     }
 
     @Override
-    public boolean onHotReloading(XposedModuleInterface.HotReloadingParam param) {
-        // 框架会接管旧一代的 HookHandle；这里只清自己的状态
-        playerHooks.clear();
-        SystemHook.uninstall();
-        systemHooked = false;
+    public synchronized boolean onHotReloading(XposedModuleInterface.HotReloadingParam param) {
+        uninstallHooks();
+        retired = true;
+        try { Config.detach(); } catch (Throwable t) { Logs.w(TAG, "config cleanup: " + t); }
         return true;
+    }
+
+    private void uninstallHooks() {
+        cancelPending();
+        try { SystemHook.uninstall(); } catch (Throwable t) { Logs.w(TAG, "system cleanup: " + t); }
+        try { NegScreenHook.uninstall(); } catch (Throwable t) { Logs.w(TAG, "card cleanup: " + t); }
+        try { XiaobuHook.uninstall(); } catch (Throwable t) { Logs.w(TAG, "assistant cleanup: " + t); }
+        for (HookHandle h : playerHooks) unhook(h);
+        playerHooks.clear();
+        pauseHooks.clear();
+        scopePackage = null;
+    }
+
+    private static void unhook(HookHandle handle) {
+        try { handle.unhook(); } catch (Throwable ignored) { }
     }
 
     @Override
     public void onHotReloaded(XposedModuleInterface.HotReloadedParam param) {
-        if (param.isSystemServer()) {
-            Config.attach(this);
-            Logs.init(this, sysContext());
-            if (!systemHooked) {
-                systemHooked = true;
-                SystemHook.install(this, systemClassLoader());
-            }
-            return;
-        }
-        String cur = currentPackage();
-        Config.attach(this);
-        Logs.init(this, appContext());
-        if (Transport.PKG.equals(cur) || XIAOBU.equals(cur) || NEGSCREEN.equals(cur)
-                || UMS.equals(cur)) {
-            try {
-                ClassLoader cl = appClassLoader();
-                if (cl != null) {
-                    if (Transport.PKG.equals(cur)) hookService(cl);
-                    else if (XIAOBU.equals(cur)) XiaobuHook.install(this, cl, playerHooks);
-                    else if (NEGSCREEN.equals(cur)) NegScreenHook.install(this, cl, playerHooks);
-                    else UmsHook.install(this, cl, playerHooks);
-                }
-            } catch (Throwable t) {
-                Logs.e(TAG, "hot reload hook failed: " + t);
-            }
+        // 也兼容尚未主动卸载句柄的旧版。先清旧钩子，再注册同 ID 的新钩子。
+        try {
+            for (HookHandle h : param.getOldHookHandles()) unhook(h);
+        } catch (Throwable ignored) { }
+        Context ctx = param.isSystemServer() ? sysContext() : appContext();
+        if (ctx != null) {
+            retired = false;
+            if (param.isSystemServer()) installSystem(ctx, ctx.getClassLoader());
+            else installApp(ctx.getPackageName(), ctx, ctx.getClassLoader());
         }
     }
 
-    /** ActivityThread 的 system context（system_server 里可用）。 */
     private static Context sysContext() {
-        try {
-            Class<?> at = Class.forName("android.app.ActivityThread");
-            Object th = at.getMethod("currentActivityThread").invoke(null);
-            if (th != null) {
-                Object ctx = at.getMethod("getSystemContext").invoke(th);
-                if (ctx instanceof Context) return (Context) ctx;
-            }
-        } catch (Throwable ignored) { }
-        return null;
+        return activityThreadContext("getSystemContext");
     }
 
-    /** 当前应用 context。 */
     private static Context appContext() {
+        return activityThreadContext("getApplication");
+    }
+
+    private static Context activityThreadContext(String getter) {
         try {
             Class<?> at = Class.forName("android.app.ActivityThread");
             Object th = at.getMethod("currentActivityThread").invoke(null);
-            if (th != null) {
-                Object app = at.getMethod("getApplication").invoke(th);
-                if (app instanceof Context) return (Context) app;
-            }
+            if (th != null) return (Context) at.getMethod(getter).invoke(th);
         } catch (Throwable ignored) { }
         return null;
     }
 
-    private static ClassLoader systemClassLoader() {
-        try {
-            Class<?> at = Class.forName("android.app.ActivityThread");
-            Object th = at.getMethod("currentActivityThread").invoke(null);
-            if (th != null) {
-                Object ctx = at.getMethod("getSystemContext").invoke(th);
-                if (ctx instanceof android.content.Context) {
-                    return ((android.content.Context) ctx).getClassLoader();
-                }
-            }
-        } catch (Throwable ignored) { }
-        return null;
-    }
-
-    private static ClassLoader appClassLoader() {
-        try {
-            Class<?> at = Class.forName("android.app.ActivityThread");
-            Object th = at.getMethod("currentActivityThread").invoke(null);
-            if (th != null) {
-                Object app = at.getMethod("getApplication").invoke(th);
-                if (app instanceof android.content.Context) {
-                    return ((android.content.Context) app).getClassLoader();
-                }
-            }
-        } catch (Throwable ignored) { }
-        return null;
-    }
-
-    private static String currentPackage() {
-        try {
-            Class<?> at = Class.forName("android.app.ActivityThread");
-            Object th = at.getMethod("currentActivityThread").invoke(null);
-            if (th != null) {
-                Object app = at.getMethod("getApplication").invoke(th);
-                if (app instanceof android.content.Context) {
-                    return ((android.content.Context) app).getPackageName();
-                }
-            }
-        } catch (Throwable ignored) { }
-        return null;
+    static boolean enabled(Context ctx) {
+        return Config.enabled(ctx);
     }
 
     // ---------- 播放器侧 ----------
@@ -181,226 +148,229 @@ public final class XposedEntry extends XposedModule {
     private void hookService(ClassLoader cl) throws Throwable {
         Class<?> svc = Class.forName(Transport.SVC, false, cl);
         Method onStart = svc.getDeclaredMethod("onStartCommand", Intent.class, int.class, int.class);
-        onStart.setAccessible(true);
-        deoptimize(onStart);
-        HookHandle h = hook(onStart)
-            .setExceptionMode(ExceptionMode.PROTECTIVE)
-            .setId("fkmedia-onStartCommand")
-            .intercept(new Hooker() {
-                @Override
-                public Object intercept(Chain chain) throws Throwable {
-                    Intent intent = (Intent) chain.getArg(0);
-                    String action = intent != null ? intent.getAction() : null;
-                    Object svc0 = chain.getThisObject();
-                    if (svc0 instanceof android.content.Context
-                            && !enabled((android.content.Context) svc0)) {
+        Method onDestroy = findMethod(svc, "onDestroy");
+        if (onDestroy == null) throw new NoSuchMethodException("MusicService.onDestroy");
+        onDestroy.setAccessible(true);
+        playerHooks.add(hook(onDestroy).setExceptionMode(ExceptionMode.PROTECTIVE)
+                .setId("fkmedia-onDestroy").intercept(new Hooker() {
+                    @Override
+                    public Object intercept(Chain chain) throws Throwable {
+                        // onDestroy 可能继承自父类，只处理任务所属的实例。
+                        synchronized (XposedEntry.this) {
+                            if (pending != null && pending.service == chain.getThisObject()) cancelPending();
+                        }
                         return chain.proceed();
                     }
-                    if (svc0 instanceof android.content.Context) Logs.refresh((android.content.Context) svc0);
-                    if (Transport.ACTION_RESUME.equals(action)) {
-                        // 必须让原 onStartCommand 继续执行：media3 的 MediaSessionService
-                        // 要在 super.onStartCommand 里把 service 转成前台，否则 5 秒后被杀
-                        Object ret = chain.proceed();
+                }));
+        onStart.setAccessible(true);
+        try { deoptimize(onStart); } catch (Throwable ignored) { }
+        playerHooks.add(hook(onStart).setExceptionMode(ExceptionMode.PROTECTIVE)
+                .setId("fkmedia-onStartCommand").intercept(new Hooker() {
+                    @Override
+                    public Object intercept(Chain chain) throws Throwable {
+                        Intent intent = (Intent) chain.getArg(0);
+                        Object service = chain.getThisObject();
+                        if (!(service instanceof Context) || intent == null
+                                || !Transport.ACTION_RESUME.equals(intent.getAction())) return chain.proceed();
+                        ResumeTask task = null;
                         try {
-                            scheduleAction(chain.getThisObject(), action);
+                            task = prepare((Context) service, intent);
+                            if (task != null) task.observePlayer();
                         } catch (Throwable t) {
-                            Logs.e(TAG, "action failed: " + t);
+                            Logs.d(TAG, "prepare resume: " + t);
                         }
-                        return ret;
+                        // media3 依赖原 onStartCommand 转前台。无论请求是否有效都只调用一次。
+                        boolean completed = false;
+                        try {
+                            Object result = chain.proceed();
+                            completed = true;
+                            return result;
+                        } finally {
+                            if (task != null) task.afterStart(completed);
+                        }
                     }
-                    return chain.proceed();
-                }
-            });
-        playerHooks.add(h);
-        Logs.i(TAG, "hooked " + Transport.SVC + ".onStartCommand");
+                }));
+        Logs.i(TAG, "hooked " + Transport.SVC + ".onStartCommand/onDestroy");
     }
 
-    // ---------- 用户暂停检测（打断 reapplyPlay）----------
+    /** 先登记任务，再进宿主，避免漏掉 onStartCommand 期间的暂停或跨进程新动作。 */
+    private synchronized ResumeTask prepare(Context service, Intent intent) {
+        if (retired) return null;
+        String origin = intent.getStringExtra(Transport.EXTRA_ORIGIN);
+        if (origin == null) origin = Transport.SRC_CTRL;
+        long requested = intent.getLongExtra(Transport.EXTRA_ACTION_AT, 0L);
+        String state = Config.actionState(service);
+        long token = Config.tokenOf(state);
+        if (token <= 0L || (requested != 0L && requested != token)) return null;
+        if (!origin.equals(Config.originOf(state))) return null;
+        if (!Config.allowed(service, origin)) return null;
+        long now = SystemClock.elapsedRealtime();
+        // 同一请求重复投递不续期；不同序号的有效新动作立即替换旧任务。
+        if (pending != null && pending.service == service && pending.token == token) return null;
+        if (lastToken == token && (requested != 0L || now - lastStart < 1500L)) return null;
+        Logs.refresh(service);
+        cancelPending();
+        pending = new ResumeTask(service, origin, token, now);
+        lastToken = token;
+        lastStart = now;
+        return pending;
+    }
 
-    private static volatile long sPauseHookAt;
-    private static Class<?> sPauseHookedClass;
+    /** 在入口锁内同时失效身份、摘掉消息；已经出队的回调也无法再起播或续投。 */
+    private void cancelPending() {
+        ResumeTask task = pending;
+        pending = null;
+        if (task != null) task.handler.removeCallbacks(task);
+    }
 
-    /**
-     * 用户暂停检测：MeiloX 的 player（media3 Player）里 pause() 被混淆成 K(false)（setPlayWhenReady(false)），
-     * 所以 hook 它的 K(boolean)：
-     *   - 参数 true  —— 是我们自己补播用的，忽略
-     *   - 参数 false —— 用户按了暂停 / 停止，记时间，reapplyPlay 就停手
-     * 如果能找到 pause() 方法也一起 hook（通用兼容）。
-     */
-    private void ensurePauseHook(Object player) {
-        if (player == null) return;
-        Class<?> c = player.getClass();
-        if (sPauseHookedClass == c) return;
-        boolean any = false;
+    /** 混淆版为 K(false)，未混淆版为 setPlayWhenReady(false) 或 pause()。 */
+    private boolean hookPause(Method method, final boolean hasFlag) {
+        if (method == null) return false;
+        if (pauseHooks.contains(method)) return true;
         try {
-            Method k = findMethod(c, "K", boolean.class);
-            if (k != null) {
-                k.setAccessible(true);
-                playerHooks.add(hook(k).setExceptionMode(ExceptionMode.PROTECTIVE)
-                        .setId("fkmedia-player-K")
-                        .intercept(new Hooker() {
-                            @Override
-                            public Object intercept(Chain chain) throws Throwable {
-                                try {
-                                    Object a0 = chain.getArg(0);
-                                    if (Boolean.FALSE.equals(a0)) {
-                                        sPauseHookAt = System.currentTimeMillis();
-                                        Logs.d(TAG, "player K(false) observed");
-                                    }
-                                } catch (Throwable ignored) { }
-                                return chain.proceed();
+            method.setAccessible(true);
+            playerHooks.add(hook(method).setExceptionMode(ExceptionMode.PROTECTIVE)
+                    .setId("fkmedia-player-" + method.getName()).intercept(new Hooker() {
+                        @Override
+                        public Object intercept(Chain chain) throws Throwable {
+                            if (!hasFlag || Boolean.FALSE.equals(chain.getArg(0))) {
+                                synchronized (XposedEntry.this) {
+                                    if (pending != null && (pending.player == null
+                                            || pending.player == chain.getThisObject())) cancelPending();
+                                }
                             }
-                        }));
-                any = true;
-            }
-        } catch (Throwable t) {
-            Logs.d(TAG, "hook player.K failed: " + t);
-        }
-        try {
-            Method pause = findMethod(c, "pause");
-            if (pause != null) {
-                pause.setAccessible(true);
-                playerHooks.add(hook(pause).setExceptionMode(ExceptionMode.PROTECTIVE)
-                        .setId("fkmedia-player-pause")
-                        .intercept(new Hooker() {
-                            @Override
-                            public Object intercept(Chain chain) throws Throwable {
-                                try {
-                                    sPauseHookAt = System.currentTimeMillis();
-                                    Logs.d(TAG, "player pause observed");
-                                } catch (Throwable ignored) { }
-                                return chain.proceed();
-                            }
-                        }));
-                any = true;
-            }
-        } catch (Throwable t) {
-            Logs.d(TAG, "hook player.pause failed: " + t);
-        }
-        if (any) {
-            sPauseHookedClass = c;
-            Logs.i(TAG, "hooked player pause-detection on " + c.getName());
-        }
-    }
-
-    /** 是否在 startedAt 之后被用户暂停过（或以其他方式来自控制中心的操作）。 */
-    private static boolean userPausedSince(long startedAt, Object svc) {
-        if (sPauseHookAt > startedAt) return true;
-        return svc instanceof Context && Config.actionAt((Context) svc) > startedAt;
-    }
-
-    /** 上一个 action 的登记时间（防重复：ColorOS 的 DOWN/UP 或连点会连发两次 ACTION_RESUME） */
-    private long lastActionAt;
-    private String lastAction;
-
-    /** 总开关（各作用域调用）。 */
-    static boolean enabled(android.content.Context ctx) {
-        return Config.enabled(ctx);
-    }
-
-    /** 等队列恢复后执行动作。最多等 WAIT_MS 毫秒，每 100ms 重试一次。 */
-    private void scheduleAction(final Object svc, final String action) {
-        // 去重：1.5 秒内同一个 action 只处理一次
-        long now = System.currentTimeMillis();
-        if (action != null && action.equals(lastAction) && now - lastActionAt < 1500) {
-            Logs.d(TAG, "skip dup " + action);
-            return;
-        }
-        lastAction = action;
-        lastActionAt = now;
-
-        final Handler h = new Handler(Looper.getMainLooper());
-        final long deadline = System.currentTimeMillis() + WAIT_MS;
-        final long startedAt = System.currentTimeMillis();
-        h.post(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    Object player = invokePlayer(svc);
-                    if (player == null) {
-                        if (System.currentTimeMillis() < deadline) h.postDelayed(this, 100);
-                        return;
-                    }
-                    if (!hasCurrentItem(player)) {
-                        if (System.currentTimeMillis() < deadline) {
-                            h.postDelayed(this, 100);
-                        } else {
-                            Logs.d(TAG, "queue still empty, give up");
+                            return chain.proceed();
                         }
+                    }));
+            pauseHooks.add(method);
+            return true;
+        } catch (Throwable t) {
+            Logs.d(TAG, "hook " + method.getName() + " failed: " + t);
+            return false;
+        }
+    }
+
+    /** 一个请求只有一个 Runnable；等待和补播共用身份，计数与截止时间均为任务私有。 */
+    private final class ResumeTask implements Runnable {
+        final Context service;
+        final String origin;
+        final long token;
+        final Handler handler = new Handler(Looper.getMainLooper());
+        long deadline;
+        Object player;
+        Method play;
+        boolean started;
+        int remaining = REPLAYS;
+        int readyStreak;
+
+        ResumeTask(Context ctx, String source, long action, long now) {
+            service = ctx;
+            origin = source;
+            token = action;
+            deadline = now + WAIT_MS;
+        }
+
+        // 在入口锁内检查。即使主线程长时间卡住或设备休眠，也不补发过期操作。
+        boolean current() {
+            return !retired && pending == this && SystemClock.elapsedRealtime() < deadline;
+        }
+
+        /** 不等 s0() 为真：取到播放器就先装暂停检测。I0 在宿主初始化前可能暂不可用。 */
+        Object observePlayer() {
+            Object target;
+            try { target = invokePlayer(service); } catch (Throwable ignored) { return null; }
+            synchronized (XposedEntry.this) {
+                if (!current() || target == null) return null;
+                if (target != player) {
+                    player = target;
+                    Class<?> c = target.getClass();
+                    Method k = findMethod(c, "K", boolean.class);
+                    Method setter = findMethod(c, "setPlayWhenReady", boolean.class);
+                    boolean kPause = hookPause(k, true);
+                    boolean setterPause = hookPause(setter, true);
+                    boolean explicitPause = hookPause(findMethod(c, "pause"), false);
+                    // If no reliable pause detector could be installed, fail closed:
+                    // do not auto-resume and risk overriding a user's pause/disable.
+                    Method action = k != null && kPause ? k : (setter != null && setterPause ? setter : null);
+                    play = (kPause || setterPause || explicitPause) ? action : null;
+                    if (play != null) play.setAccessible(true);
+                }
+                return target;
+            }
+        }
+
+        void afterStart(boolean completed) {
+            synchronized (XposedEntry.this) {
+                if (pending != this) return;
+                if (completed && current()) {
+                    try {
+                        observePlayer();
+                        if (current() && handler.post(this)) return;
+                    } catch (Throwable t) {
+                        Logs.d(TAG, "start resume: " + t);
+                    }
+                }
+                if (pending == this) cancelPending();
+            }
+        }
+
+        @Override
+        public void run() {
+            int delay = 0;
+            try {
+                synchronized (XposedEntry.this) {
+                    if (!current()) return;
+                }
+                Object target = observePlayer();
+                boolean ready = target != null && hasCurrentItem(target);
+                if (started && remaining <= 8 && ready && isPlayWhenReady(target)) {
+                    if (++readyStreak >= 3) return;
+                } else {
+                    readyStreak = 0;
+                }
+                // 查配置期间也允许其他线程取消。进锁后再确认身份和时限，才可写入。
+                String state = Config.actionState(service);
+                if (!Config.allowed(service, origin) || Config.tokenOf(state) != token
+                        || !origin.equals(Config.originOf(state))) return;
+                synchronized (XposedEntry.this) {
+                    if (!current()) return;
+                    if (!started && !ready) {
+                        delay = POLL_MS;
                         return;
                     }
-                    // 走到这里的只剩 ACTION_RESUME（唤醒后起播）
-                    ensurePauseHook(player);
-                    invokeBool(player, "K", true);
-                    // 恢复协程会把快照里的 playWhenReady 再覆盖一次（常为 false），
-                    // 导致"封面出来但仍暂停"。持续补 K(true) 把它拉回来。
-                    // 但用户一旦有操作（CTRL 广播 → markAction），立刻停手。
-                    reapplyPlay(h, svc, 12, startedAt);
-                    Logs.d(TAG, "action " + action);
-                } catch (Throwable t) {
-                    Logs.e(TAG, "action failed: " + t);
+                    if (started) remaining--;
+                    if (ready) {
+                        if (play == null) return;
+                        if (!started) {
+                            // 仅首次起播时切换一次截止时间；留一拍调度余量，总时限仍为 13 秒。
+                            deadline = Math.min(deadline + REPLAYS * REPLAY_MS,
+                                    SystemClock.elapsedRealtime() + (REPLAYS + 1) * REPLAY_MS);
+                            started = true;
+                        }
+                        play.invoke(target, true);
+                    }
+                    if (remaining > 0) delay = REPLAY_MS;
+                }
+            } catch (Throwable t) {
+                Logs.d(TAG, "resume failed: " + t);
+            } finally {
+                synchronized (XposedEntry.this) {
+                    if (pending == this && (delay == 0 || !current()
+                            || !handler.postDelayed(this, delay))) cancelPending();
                 }
             }
-        });
+        }
     }
 
-    /**
-     * 持续补 K(true)：每 250ms 一次，共 n 次（覆盖恢复协程把 playWhenReady 写回 false）。
-     * startedAt 之后若用户有动作（Config.actionAt > startedAt），立即停止补播。
-     */
-    private int playReadyStreak;
-
-    private void reapplyPlay(final Handler h, final Object svc, final int n, final long startedAt) {
-        if (n <= 0) return;
-        h.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    if (userPausedSince(startedAt, svc)) {
-                        Logs.d(TAG, "reapply stopped by user action");
-                        return;
-                    }
-                    Object player = invokePlayer(svc);
-                    if (player != null) {
-                        // 恢复协程已经把我们补的 playWhenReady 保留下来了（真的在播）→ 不用再补。
-                        // 保守：要连续 2 次为 true 且已经补过 1 秒（n <= 8）才停，防止恢复协程
-                        // 在 250ms 之后再盖一次 playWhenReady=false。
-                        if (n <= 8 && isPlayWhenReady(player)) {
-                            if (playReadyStreak >= 2) {
-                                Logs.d(TAG, "reapply: already playing, stop");
-                                return;
-                            }
-                            playReadyStreak++;
-                        } else {
-                            playReadyStreak = 0;
-                        }
-                        invokeBool(player, "K", true);
-                    }
-                } catch (Throwable t) {
-                    Logs.d(TAG, "reapply failed: " + t);
-                }
-                reapplyPlay(h, svc, n - 1, startedAt);
-            }
-        }, 250);
-    }
-
-    /** media3 Player.getPlayWhenReady()（个别版本可能被混淆，找不到就当 false 继续补）。 */
     private static boolean isPlayWhenReady(Object player) {
         try {
             Method m = findMethod(player.getClass(), "getPlayWhenReady");
+            if (m == null) m = findMethod(player.getClass(), "i0");
             if (m == null) return false;
             m.setAccessible(true);
             return Boolean.TRUE.equals(m.invoke(player));
         } catch (Throwable t) {
             return false;
-        }
-    }
-
-    private static void invokeBool(Object player, String name, boolean v) throws Exception {
-        Method m = findMethod(player.getClass(), name, boolean.class);
-        if (m != null) {
-            m.setAccessible(true);
-            m.invoke(player, v);
         }
     }
 
@@ -419,7 +389,7 @@ public final class XposedEntry extends XposedModule {
             s0.setAccessible(true);
             return Boolean.TRUE.equals(s0.invoke(player));
         } catch (Throwable t) {
-            return true;
+            return false; // 初始化中暂不可读，不能当作队列已恢复。
         }
     }
 

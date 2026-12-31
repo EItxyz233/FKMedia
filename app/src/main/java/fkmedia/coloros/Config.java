@@ -2,28 +2,19 @@ package fkmedia.coloros;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.provider.Settings;
+import android.os.Bundle;
+
+import java.util.HashMap;
+import java.util.Map;
 
 import io.github.libxposed.api.XposedInterface;
 
 /**
- * 配置：模块自己的 SharedPreferences（名字 {@link #PREFS}）。
- *
- *  - 模块 app（设置页 GUI）用普通 getSharedPreferences 读写；
- *  - hook 进程（system_server / 播放器 / 小布 / 负一屏 / UMS）用 libxposed 的
- *    {@link XposedInterface#getRemotePreferences(String)} 读同一份 —— 这是 LSPosed 给模块的
- *    跨进程配置通道（不需要 WRITE_SECURE_SETTINGS 之类的权限）。
- *
- * 键：
- *   enable        总开关（默认 true）
- *   ctrl_center   控制中心唤醒（默认 true）
- *   xiaobu        小布助手（默认 true）
- *   negscreen     负一屏超音乐卡片（默认 true）
- *   card_visible  桌面音乐聚合卡显示条件（默认 true）
- *   debug         调试日志（默认 false）
- *
- * 另外「用户动作时间戳」是 system_server 写、播放器进程读的跨进程标记，仍放 Settings.Secure
- * （system_server 写它不需要额外权限，别的进程读也不需要）。
+ * One configuration owner: module's local SharedPreferences. Scoped processes
+ * receive a coherent snapshot from system_server hook in Settings.Secure.
+ * There is no fallback to a host's private prefs or a stale remote cache.
+ * Missing initial config uses documented defaults; unreadable/malformed config
+ * fails closed for enabled actions.
  */
 public final class Config {
     public static final String PREFS = "fkmedia_prefs";
@@ -33,101 +24,214 @@ public final class Config {
     public static final String K_NEGSCREEN = "negscreen";
     public static final String K_CARD_VISIBLE = "card_visible";
     public static final String K_DEBUG = "debug";
-
-    /** 用户动作时间戳（ms）：CTRL 收到 pause/next/prev/play 时写；播放器侧 reapplyPlay 读到比自己的开始时间新就停手。 */
     public static final String K_ACTION_AT = "fkmedia_action_at";
+    static final String[] KEYS = {K_ENABLE, K_CTRL_CENTER, K_XIAOBU,
+            K_NEGSCREEN, K_CARD_VISIBLE, K_DEBUG};
+    static final String SECURE_CONFIG = "fkmedia_config_v2";
+    static final String SECURE_ACTION = "fkmedia_action_state_v2";
 
-    /** hook 进程里拿 remote prefs 用的入口（XposedEntry 初始化时设）。 */
-    private static volatile XposedInterface ipc;
-    /** getRemotePreferences 拿到的实例缓存（LSPosed 的实现每次读会自己 reload 文件）。 */
-    private static volatile SharedPreferences remote;
+    private static volatile SharedPreferences testRemote;
+    private static volatile Context hostContext;
+    private static volatile boolean hookProcess;
 
     private Config() {}
 
-    static void attach(XposedInterface i) {
-        ipc = i;
-        remote = null;
+    static void attach(XposedInterface i, Context host) {
+        hostContext = host;
+        testRemote = null;
+        hookProcess = true;
     }
 
-    /** 读 hook 进程用的 SharedPreferences：优先 remote（LSPosed），没有则退回本地（模块 app 自己）。 */
-    private static SharedPreferences prefs(Context ctx) {
-        SharedPreferences r = remote;
-        if (r != null) return r;
-        XposedInterface i = ipc;
-        if (i != null) {
+    static void detach() {
+        hookProcess = false;
+        testRemote = null;
+        hostContext = null;
+    }
+
+    /** Isolated unit tests only. No production remote preference authority is used. */
+    static void attachForTest(SharedPreferences prefs) {
+        hookProcess = true;
+        hostContext = null;
+        testRemote = prefs;
+    }
+
+    /** Module GUI only. Reads and writes the actual local owner. */
+    public static SharedPreferences local(Context ctx) {
+        if (ctx == null) return null;
+        try { return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE); }
+        catch (Throwable t) { return null; }
+    }
+
+    /** One coherent snapshot; null means unavailable or malformed, never "all enabled". */
+    private static Bundle snapshot(Context ctx) {
+        if (!hookProcess) return null;
+        SharedPreferences test = testRemote;
+        if (test != null) {
             try {
-                SharedPreferences sp = i.getRemotePreferences(PREFS);
-                if (sp != null) {
-                    remote = sp;
-                    return sp;
+                Bundle b = new Bundle();
+                Map<String, ?> all = test.getAll();
+                if (all == null) return null;
+                for (String k : KEYS) {
+                    if (all.containsKey(k)) {
+                        Object v = all.get(k);
+                        b.putBoolean(k, v instanceof Boolean && (Boolean) v);
+                    }
                 }
-            } catch (Throwable ignored) { }
+                return b;
+            } catch (Throwable t) { return null; }
         }
+        Context c = ctx != null ? ctx : hostContext;
+        if (c == null) return null;
         try {
-            return ctx != null ? ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE) : null;
-        } catch (Throwable t) {
-            return null;
+            String raw = android.provider.Settings.Secure.getString(c.getContentResolver(), SECURE_CONFIG);
+            if (raw == null) return new Bundle(); // no saved config yet: documented defaults
+            return parse(raw);
+        } catch (Throwable t) { return null; }
+    }
+
+    private static Bundle parse(String raw) {
+        if (raw == null || raw.length() > 512) return null;
+        Map<String, Boolean> values = new HashMap<>();
+        for (String part : raw.split(",", -1)) {
+            String[] kv = part.split("=", -1);
+            if (kv.length != 2 || !("1".equals(kv[1]) || "0".equals(kv[1]))) return null;
+            boolean known = false;
+            for (String k : KEYS) if (k.equals(kv[0])) { known = true; break; }
+            if (!known || values.put(kv[0], "1".equals(kv[1])) != null) return null;
         }
+        if (values.size() != KEYS.length) return null;
+        Bundle b = new Bundle();
+        for (String k : KEYS) b.putBoolean(k, values.get(k));
+        return b;
+    }
+
+    public static String encode(Context localContext) {
+        StringBuilder out = new StringBuilder();
+        for (String k : KEYS) {
+            if (out.length() > 0) out.append(',');
+            out.append(k).append('=').append(storedBool(localContext, k, defaultOf(k)) ? '1' : '0');
+        }
+        return out.toString();
+    }
+
+    private static boolean defaultOf(String key) {
+        return !K_DEBUG.equals(key);
+    }
+
+    private static boolean from(Bundle b, String key, boolean def) {
+        if (b == null || key == null) return false;
+        if (!b.containsKey(key)) return def;
+        return b.getBoolean(key, false);
+    }
+
+    private static boolean fromLocal(Context ctx, String key, boolean def) {
+        SharedPreferences sp = local(ctx);
+        if (sp == null || key == null) return false;
+        try {
+            if (!sp.contains(key)) return def;
+            Object v = sp.getAll().get(key);
+            return v instanceof Boolean ? (Boolean) v : false;
+        } catch (Throwable t) { return false; }
     }
 
     public static boolean getBool(Context ctx, String key, boolean def) {
-        SharedPreferences sp = prefs(ctx);
-        if (sp == null) return def;
-        try {
-            return sp.getBoolean(key, def);
-        } catch (Throwable t) {
-            return def;
-        }
+        if (!hookProcess) return fromLocal(ctx, key, def);
+        Bundle b = snapshot(ctx);
+        return b != null && from(b, key, def);
     }
 
-    /** 只在模块 app（设置页）里调用：写本地 SharedPreferences。 */
+    /** GUI write. Commit is checked; callers verify/restore UI on false. */
     public static boolean putBool(Context ctx, String key, boolean v) {
-        try {
-            SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-            return sp.edit().putBoolean(key, v).commit();
-        } catch (Throwable t) {
-            return false;
-        }
+        if (key == null) return false;
+        SharedPreferences sp = local(ctx);
+        if (sp == null) return false;
+        try { return sp.edit().putBoolean(key, v).commit(); }
+        catch (Throwable t) { return false; }
     }
 
-    /** 总开关（没设过 → 开） */
+    public static boolean storedBool(Context ctx, String key, boolean def) {
+        if (hookProcess) {
+            Bundle b = snapshot(ctx);
+            return b != null && from(b, key, def);
+        }
+        return fromLocal(ctx, key, def);
+    }
+
+    private static boolean feature(Context ctx, String key, boolean def) {
+        if (!hookProcess) return fromLocal(ctx, K_ENABLE, true) && fromLocal(ctx, key, def);
+        Bundle b = snapshot(ctx);
+        return b != null && from(b, K_ENABLE, true) && from(b, key, def);
+    }
+
     public static boolean enabled(Context ctx) {
-        return getBool(ctx, K_ENABLE, true);
+        if (!hookProcess) return fromLocal(ctx, K_ENABLE, true);
+        Bundle b = snapshot(ctx);
+        return b != null && from(b, K_ENABLE, true);
     }
-
     public static boolean ctrlCenter(Context ctx) {
-        return enabled(ctx) && getBool(ctx, K_CTRL_CENTER, true);
+        if (!hookProcess) return fromLocal(ctx, K_ENABLE, true) && fromLocal(ctx, K_CTRL_CENTER, true);
+        Bundle b = snapshot(ctx);
+        return b != null && from(b, K_ENABLE, true) && from(b, K_CTRL_CENTER, true);
+    }
+    public static boolean xiaobu(Context ctx) { return feature(ctx, K_XIAOBU, true); }
+    public static boolean negscreen(Context ctx) { return feature(ctx, K_NEGSCREEN, true); }
+    public static boolean cardVisible(Context ctx) { return feature(ctx, K_CARD_VISIBLE, true); }
+    public static boolean debug(Context ctx) { return feature(ctx, K_DEBUG, false); }
+
+    /** Eligibility for a control source, including total and feature switches. */
+    public static boolean allowed(Context ctx, String origin) {
+        if (origin == null || "ctrl".equals(origin) || "control".equals(origin) || "ctrl_center".equals(origin))
+            return ctrlCenter(ctx);
+        if ("xiaobu".equals(origin)) return xiaobu(ctx);
+        if ("negscreen".equals(origin)) return negscreen(ctx);
+        return false;
     }
 
-    public static boolean xiaobu(Context ctx) {
-        return enabled(ctx) && getBool(ctx, K_XIAOBU, true);
-    }
-
-    /** 负一屏「超音乐」卡片：把 FKMedia 作为可选音源接进去。 */
-    public static boolean negscreen(Context ctx) {
-        return enabled(ctx) && getBool(ctx, K_NEGSCREEN, true);
-    }
-
-    /** 桌面/负一屏的「音乐聚合卡」：让 UMS 认为白名单音乐 App 已安装（删了也能显示）。 */
-    public static boolean cardVisible(Context ctx) {
-        return enabled(ctx) && getBool(ctx, K_CARD_VISIBLE, true);
-    }
-
-    public static boolean debug(Context ctx) {
-        return getBool(ctx, K_DEBUG, false);
-    }
-
-    public static long actionAt(Context ctx) {
+    /** Single atomic value. Do not compare wall-clock values or legacy timestamps. */
+    static String actionState(Context ctx) {
+        if (!hookProcess) return null;
         try {
-            return Settings.Secure.getLong(ctx.getContentResolver(), K_ACTION_AT, 0L);
-        } catch (Throwable t) {
-            return 0L;
-        }
+            Context c = ctx != null ? ctx : hostContext;
+            if (c == null) return null;
+            return android.provider.Settings.Secure.getString(c.getContentResolver(), SECURE_ACTION);
+        } catch (Throwable t) { return null; }
     }
 
-    public static void markAction(Context ctx) {
+    static long tokenOf(String state) {
+        if (state == null) return 0L;
+        int p = state.indexOf('|');
+        if (p <= 0) return 0L;
+        try { return Long.parseLong(state.substring(0, p)); }
+        catch (Throwable t) { return 0L; }
+    }
+
+    static String originOf(String state) {
+        if (state == null) return null;
+        int p = state.indexOf('|');
+        return p <= 0 ? null : state.substring(p + 1);
+    }
+
+    public static long actionAt(Context ctx) { return tokenOf(actionState(ctx)); }
+
+    /** Writer runs in system_server. One store prevents taking token from another action. */
+    static synchronized boolean markAction(Context ctx, long token, String origin) {
+        if (ctx == null || token == 0L || origin == null) return false;
         try {
-            Settings.Secure.putLong(ctx.getContentResolver(), K_ACTION_AT, System.currentTimeMillis());
-        } catch (Throwable ignored) { }
+            return android.provider.Settings.Secure.putString(ctx.getContentResolver(),
+                    SECURE_ACTION, token + "|" + origin);
+        } catch (Throwable t) { return false; }
+    }
+
+    /** Module GUI only: send the local committed snapshot without exposing Transport. */
+    public static boolean sendToSystem(Context ctx, String encoded) {
+        return Transport.publishConfig(ctx, encoded);
+    }
+
+    /** System_server only: publish the exact owner snapshot given by the module GUI. */
+    static boolean publish(Context ctx, String raw) {
+        if (ctx == null || parse(raw) == null) return false;
+        try {
+            return android.provider.Settings.Secure.putString(ctx.getContentResolver(), SECURE_CONFIG, raw);
+        } catch (Throwable t) { return false; }
     }
 }

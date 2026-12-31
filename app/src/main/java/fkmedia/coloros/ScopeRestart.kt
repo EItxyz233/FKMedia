@@ -1,7 +1,5 @@
 package fkmedia.coloros
 
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 
 /**
@@ -17,7 +15,7 @@ object ScopeRestart {
     )
 
     sealed class Result {
-        /** 成功全部重启 */
+        /** 各作用域已发送停止请求（不代表模块重新加载成功） */
         object Ok : Result()
         /** 没有 su（设备没 root / 没授权） */
         object NoSu : Result()
@@ -43,49 +41,40 @@ object ScopeRestart {
         return null
     }
 
-    /** 返回结果。会阻塞：请在后台线程调用。 */
+    /** Stop each scope separately, with bounded time. Not proof of a completed module reload. */
     fun restart(): Result {
         val su = suPath() ?: return Result.NoSu
-        val cmd = StringBuilder("am force-stop")
-        for (p in PACKAGES) cmd.append(' ').append(p)
-        return runRoot(su, cmd.toString())
-    }
-
-    private fun runRoot(su: String, shell: String): Result {
-        var proc: Process? = null
-        try {
-            proc = ProcessBuilder(su, "-c", shell)
-                .redirectErrorStream(true)
-                .start()
-            val out = StringBuilder()
-            // 授权框/命令输出：后台读，避免管道堵死
-            val reader = Thread {
-                try {
-                    BufferedReader(InputStreamReader(proc.inputStream)).use { r ->
-                        var line: String?
-                        while (r.readLine().also { line = it } != null) out.append(line).append('\n')
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(45)
+        val failed = StringBuilder()
+        for (pkg in PACKAGES) {
+            val left = TimeUnit.NANOSECONDS.toSeconds(deadline - System.nanoTime())
+            if (left <= 0) { failed.append(if (failed.isEmpty()) "" else "; ").append(pkg).append(": 超时"); continue }
+            // One package per invocation: ColorOS am force-stop accepts one PACKAGE.
+            val proc = try {
+                ProcessBuilder(su, "-c", "am force-stop " + pkg).redirectErrorStream(true).start()
+            } catch (t: Throwable) { failed.append(if (failed.isEmpty()) "" else "; ").append(pkg).append(": ").append(t.message ?: "失败"); continue }
+            try {
+                val out = StringBuilder()
+                val reader = Thread {
+                    try { proc.inputStream.bufferedReader().use { r ->
+                        var line: String?; while (r.readLine().also { line = it } != null) out.append(line).append('\n')
+                    } } catch (_: Throwable) {}
+                }.apply { isDaemon = true; start() }
+                if (!proc.waitFor(left, TimeUnit.SECONDS)) {
+                    proc.destroyForcibly()
+                    failed.append(if (failed.isEmpty()) "" else "; ").append(pkg).append(": 超时")
+                } else {
+                    reader.join(300)
+                    if (proc.exitValue() != 0) {
+                        val msg = out.toString().trim().ifEmpty { if (proc.exitValue() == 1) "无su权限" else "退出码 ${proc.exitValue()}" }
+                        failed.append(if (failed.isEmpty()) "" else "; ").append(pkg).append(": ").append(msg)
                     }
-                } catch (_: Throwable) {}
+                }
+            } catch (t: Throwable) {
+                try { proc.destroyForcibly() } catch (_: Throwable) {}
+                failed.append(if (failed.isEmpty()) "" else "; ").append(pkg).append(": ").append(t.message ?: "失败")
             }
-            reader.isDaemon = true
-            reader.start()
-            // 等 root 授权（用户可能要点弹框）：最多 30 秒
-            if (!proc.waitFor(30, TimeUnit.SECONDS)) {
-                try { proc.destroy() } catch (_: Throwable) {}
-                return Result.Failed("等待 root 授权超时")
-            }
-            reader.join(500)
-            val code = proc.exitValue()
-            if (code != 0) {
-                val msg = out.toString().trim()
-                // KSU/Magisk 拒绝授权时 su 会以非 0 退出且无输出
-                return if (msg.isEmpty()) Result.NoSu else Result.Failed(msg)
-            }
-            return Result.Ok
-        } catch (t: Throwable) {
-            return Result.Failed(t.message ?: t.javaClass.simpleName)
-        } finally {
-            try { proc?.destroy() } catch (_: Throwable) {}
         }
+        return if (failed.isEmpty()) Result.Ok else Result.Failed(failed.toString())
     }
 }

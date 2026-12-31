@@ -11,7 +11,11 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ConcurrentHashMap;
+import java.lang.ref.WeakReference;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Vector;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import io.github.libxposed.api.XposedInterface.Chain;
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
@@ -29,7 +33,7 @@ import io.github.libxposed.api.XposedInterface.Hooker;
  *   1. 在 getMusicSourceListFromPluginData 的返回值里追加一个 MusicSource（id=99、
  *      name=FKMedia、appPackage=com.neoruaa.meilox）。id 不在 1..4，所以图标走默认分支
  *      ——「音乐」APP 的图标（supermusic_ic_music_source_round / supermusic_ic_music_source）。
- *   2. 在 f.e(int) 里，sid=99 时返回一个 r90.b 代理：next/pause/e(播放) 转给 system_server 的
+ *   2. 在 f.e(int) 里，sid=99 时返回一个 r90.b 代理：next/pause/g(切换) 转给 system_server 的
  *      CTRL 广播（与系统媒体键同一条路，复用 Transport）。
  */
 final class NegScreenHook {
@@ -61,275 +65,324 @@ final class NegScreenHook {
     private NegScreenHook() {}
 
     static void install(XposedEntry mod, ClassLoader cl, List<HookHandle> handles) {
+        if (!hookComposeFactory(mod, cl, handles)) return;
         hookSourceList(mod, cl, handles);
         hookMusicDataManager(mod, cl, handles);
         hookActiveMusicSource(mod, cl, handles);
         hookSetSelectedSource(mod, cl, handles);
-        hookComposeFactory(mod, cl, handles);
         hookSourceAdapter(mod, cl, handles);
-        hookCardButtons(mod, cl, handles);
-        hookEventUpdate(mod, cl, handles);
-        hookCoverLoader(mod, cl, handles);
     }
 
-            /**
-     * 负一屏的封面加载器 y90.c$a.call()：它会先按 md5(url) 找本地缓存，
-     * 命中就 decodeFile → y90.c.b(ctx,bmp) 生成模糊背景 → 返回 Pair(coverUri, bgUri)。
-     * 我们把封面 JPEG 预先写到它的缓存路径（coverFileFor），所以这里不需要干预，
-     * 只要对我们的 url 打个日志、照常 proceed 即可（模糊交给原厂）。
-     */
-    private static void hookCoverLoader(XposedEntry mod, final ClassLoader cl, List<HookHandle> handles) {
-        try {
-            Class<?> c = Class.forName("y90.c$a", false, cl);
-            // 诊断：看 q90.b 有没有真的去 new 这个 Callable（拿封面）
+    private static final Object LOCK = new Object();
+    private static volatile Binding active;
+    private static volatile int generation;
+    private static volatile boolean nativeSource, otherSelected;
+    private static final List<WeakReference<List<?>>> injected = new ArrayList<>();
+    private static final List<WeakReference<Object>> owned = new ArrayList<>();
+    private static final AtomicInteger nextTag = new AtomicInteger();
+    private static final int FULL = 0, TIME = 1, ART = 2, DATA_SONG_TIME = 0x100;
+
+    static void uninstall() {
+        synchronized (LOCK) {
+            detachLocked();
+            for (WeakReference<List<?>> ref : injected) removeSelf(ref.get());
+            injected.clear();
+            owned.clear();
+            nativeSource = otherSelected = false;
+            sApp = null;
+        }
+    }
+
+    private static void detachLocked() {
+        generation++;
+        Binding old = active;
+        active = null;
+        if (old == null) return;
+        try { old.context.unregisterReceiver(old); } catch (Throwable ignored) { }
+        old.replay.removeCallbacksAndMessages(null);
+        old.covers.close();
+    }
+
+    private static Binding bind(Object adapter, ClassLoader cl) throws Exception {
+        int epoch = generation;
+        if (adapter == null || nativeSource || otherSelected || !CLS_COMPOSE.equals(adapter.getClass().getName())) return null;
+        Binding current = active;
+        if (current != null && current.adapter.get() == adapter)
+            return current.enabledNow() ? current : null;
+        Context ctx = contextOf(adapter);
+        if (ctx == null) return null;
+        Context app = ctx.getApplicationContext();
+        if (app != null) ctx = app;
+        if (!enabled(ctx)) return null;
+        Binding fresh;
+        synchronized (LOCK) {
+            current = active;
+            if (current != null && current.adapter.get() == adapter) return current;
+            if (generation != epoch || nativeSource || otherSelected) return null;
+            fresh = new Binding(ctx, adapter, cl);
+            ctx.registerReceiver(fresh, new android.content.IntentFilter(Transport.ACTION_INFO),
+                    Context.RECEIVER_EXPORTED);
+            detachLocked();
+            active = fresh;
+        }
+        fresh.request(FULL);
+        return fresh;
+    }
+
+    private static final class Frame {
+        final String title, artist, track, cover;
+        final long duration, position;
+        final boolean live;
+        final int state;
+        String url;
+
+        Frame(Intent i, Frame previous) {
+            title = i.getStringExtra(Transport.EXTRA_TITLE);
+            artist = i.getStringExtra(Transport.EXTRA_ARTIST);
+            duration = Math.max(0, i.getLongExtra(Transport.EXTRA_DURATION, 0));
+            position = Math.max(0, i.getLongExtra(Transport.EXTRA_POSITION, 0));
+            live = i.getBooleanExtra(Transport.EXTRA_LIVE, true);
+            state = live ? mapPlayState(i.getIntExtra(Transport.EXTRA_STATE, -1)) : 2;
+            String id = i.getStringExtra(Transport.EXTRA_TRACK);
+            track = id == null || id.isEmpty() ? title + "\n" + artist + "\n" + duration : id;
+            String raw = i.getStringExtra(Transport.EXTRA_COVER);
+            if (raw == null && !i.hasExtra(Transport.EXTRA_COVER) && previous != null
+                    && track.equals(previous.track)) raw = previous.cover;
+            cover = raw != null && raw.startsWith("fkmedia://cover/") && raw.length() > 16
+                    && raw.length() <= 4096 ? raw : null;
+            if (previous != null && cover != null && cover.equals(previous.cover)) url = previous.url;
+        }
+
+        boolean sameSong(Frame other) {
+            return other != null && track.equals(other.track) && duration == other.duration
+                    && Objects.equals(title, other.title) && Objects.equals(artist, other.artist)
+                    && Objects.equals(url, other.url);
+        }
+    }
+
+    /** Receiver callbacks and cover completions run on the main looper; hooks may run anywhere. */
+    private static final class Binding extends android.content.BroadcastReceiver {
+        final Context context;
+        final WeakReference<Object> adapter;
+        final ClassLoader cl;
+        final Object proxy;
+        final CoverCache covers;
+        final android.os.Handler replay = new android.os.Handler(android.os.Looper.getMainLooper());
+        final Field events, data;
+        final int[] pending = new int[3];
+        final long[] requested = new long[3];
+        volatile boolean dispatching;
+        volatile long lastEvent;
+        volatile WeakReference<?>[] previousEvents, previousData;
+        long sequence, lastArt;
+        int artAttempts, coverVersion;
+        boolean loading;
+        Frame last;
+        Constructor<?> timeCtor, pairCtor;
+
+        Binding(Context ctx, Object f, ClassLoader cl) throws Exception {
+            this.cl = cl;
+            context = ctx;
+            adapter = new WeakReference<>(f);
+            events = observerField(f, "d");
+            data = observerField(f, "c");
+            proxy = controller(cl, f);
+            covers = new CoverCache(ctx);
+        }
+
+        boolean enabledNow() {
+            if (active != this || !enabled(context)) return false;
+            if (adapter.get() != null) return active == this;
+            synchronized (LOCK) { if (active == this) detachLocked(); }
+            return false;
+        }
+
+        private static Field observerField(Object f, String name) throws Exception {
+            Field field = f.getClass().getDeclaredField(name);
+            field.setAccessible(true);
+            if (!(field.get(f) instanceof Map)) throw new IllegalStateException("compose." + name);
+            return field;
+        }
+
+        private Object[] observers(Field field) throws Exception {
+            Object f = adapter.get();
+            if (f == null) return new Object[0];
+            Object vector = ((Map<?, ?>) field.get(f)).get(SID);
+            return vector instanceof Vector ? ((Vector<?>) vector).toArray() : new Object[0];
+        }
+
+        private static boolean changed(WeakReference<?>[] prev, Object[] now) {
+            if (prev == null || prev.length != now.length) return true;
+            for (int i = 0; i < now.length; i++) if (prev[i].get() != now[i]) return true;
+            return false;
+        }
+
+        private static WeakReference<?>[] remember(Object[] items) {
+            WeakReference<?>[] refs = new WeakReference<?>[items.length];
+            for (int i = 0; i < items.length; i++) refs[i] = new WeakReference<>(items[i]);
+            return refs;
+        }
+
+        // A registration can race the first broadcast or arrive during the request cooldown.
+        // Replay only to vectors whose membership changed, without another broadcast round trip.
+        private final Runnable replayObservers = () -> {
             try {
-                java.lang.reflect.Constructor<?> ctor =
-                        c.getDeclaredConstructor(Context.class, String.class);
-                ctor.setAccessible(true);
-                handles.add(mod.hook(ctor).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(new Hooker() {
-                    @Override
-                    public Object intercept(Chain chain) throws Throwable {
-                        try {
-                            Object u = chain.getArg(1);
-                            if (u instanceof String && ((String) u).startsWith("fkmedia://cover")) {
-                                String diag = "";
-                                try {
-                                    Class<?> yc = Class.forName("y90.c", false, cl);
-                                    Field eh = yc.getDeclaredField("e");
-                                    eh.setAccessible(true);
-                                    Field ds = yc.getDeclaredField("d");
-                                    ds.setAccessible(true);
-                                    Object hdl = eh.get(null);
-                                    Object set = ds.get(null);
-                                    boolean inSet = false;
-                                    try { inSet = (Boolean) set.getClass()
-                                            .getMethod("contains", Object.class).invoke(set, u); }
-                                    catch (Throwable ignored) { }
-                                    Field hh = yc.getDeclaredField("h");
-                                    hh.setAccessible(true);
-                                    diag = " handler=" + (hdl != null) + " inSet=" + inSet
-                                            + " hSame=" + String.valueOf(u).equals(hh.get(null));
-                                } catch (Throwable t) {
-                                    diag = " diagFailed=" + t;
-                                }
-                                Logs.d(TAG, "neg coverLoader ctor url=" + u + diag);
-                            }
-                        } catch (Throwable ignored) { }
-                        return chain.proceed();
-                    }
-                }));
-            } catch (Throwable t) {
-                Logs.d(TAG, "neg coverLoader ctor hook failed: " + t);
-            }
-            for (Method m : c.getDeclaredMethods()) {
-                if (!"call".equals(m.getName()) || m.getParameterCount() != 0) continue;
-                Logs.d(TAG, "neg coverLoader hooking method " + m + " synth=" + m.isSynthetic());
-                m.setAccessible(true);
-                handles.add(mod.hook(m).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(new Hooker() {
-                    @Override
-                    public Object intercept(Chain chain) throws Throwable {
-                        boolean mine = false;
-                        try {
-                            Object self = chain.getThisObject();
-                            Logs.d(TAG, "neg coverLoader call() entered url="
-                                    + fieldByName(self, "b"));
-                        } catch (Throwable ignored) { }
-                        try {
-                            Object self = chain.getThisObject();
-                            Field uf = self.getClass().getDeclaredField("b");
-                            uf.setAccessible(true);
-                            Object url = uf.get(self);
-                            mine = url instanceof String
-                                    && ((String) url).startsWith("fkmedia://cover");
-                        } catch (Throwable t) {
-                            Logs.d(TAG, "neg coverLoader pre failed: " + t);
-                        }
-                        Object res = null;
-                        try {
-                            res = chain.proceed();
-                        } catch (Throwable t) {
-                            Logs.d(TAG, "neg coverLoader proceed threw: " + t
-                                    + " cause=" + t.getCause());
-                            throw t;
-                        }
-                        if (mine) {
-                            Object a = null, b = null;
-                            try {
-                                a = res.getClass().getMethod("d").invoke(res);
-                                b = res.getClass().getMethod("e").invoke(res);
-                            } catch (Throwable ignored) { }
-                            Logs.d(TAG, "neg coverLoader result -> first=" + a + " second=" + b
-                                    + " resClass=" + (res == null ? "null" : res.getClass().getName()));
-                        }
-                        return res;
-                    }
-                }));
-            }
-            Logs.i(TAG, "neg screen: hooked cover loader y90.c$a.call");
-        } catch (Throwable t) {
-            Logs.w(TAG, "neg screen: hook cover loader failed: " + t);
+                if (!enabledNow()) return;
+                if (last != null) dispatch(last, false, false, false);
+                else request(FULL);
+            } catch (Throwable t) { Logs.d(TAG, "neg replay failed: " + t); }
+        };
+
+        void observerAdded() {
+            if (dispatching || active != this) return;
+            replay.removeCallbacks(replayObservers);
+            replay.post(replayObservers);
         }
-    }
 
-    /** File → content:// uri（负一屏 y90.c.g 用它的 FileProvider 生成，并给外部包授权）。 */
-    private static Object toContentUri(ClassLoader cl, Object file) {
-        try {
-            Class<?> yc = Class.forName("y90.c", false, cl);
-            Method g = null;
-            for (Method m : yc.getDeclaredMethods()) {
-                if ("g".equals(m.getName()) && m.getParameterCount() == 3) { g = m; break; }
+        boolean request(int kind) {
+            if (dispatching || !enabledNow()) return false;
+            int tag;
+            synchronized (this) {
+                long now = SystemClock.elapsedRealtime();
+                if (kind != ART && lastEvent != 0 && now - lastEvent < 450) return true;
+                if (kind == TIME && pending[FULL] != 0 && now - requested[FULL] < 1800) return true;
+                long interval = pending[kind] != 0 ? 2000 : kind == TIME ? 800 : 400;
+                if (requested[kind] != 0 && now - requested[kind] < interval) return true;
+                do { tag = nextTag.incrementAndGet() & Integer.MAX_VALUE; } while (tag == 0);
+                pending[kind] = tag;
+                requested[kind] = now;
             }
-            if (g == null) return null;
-            g.setAccessible(true);
-            return g.invoke(null, file, sCtx, java.util.Collections.emptyList());
-        } catch (Throwable t) {
-            Logs.d(TAG, "neg toContentUri failed: " + t);
-            return null;
+            if (active == this && Transport.reqInfo(context, tag, kind == ART, Transport.SRC_NEGSCREEN)) return true;
+            synchronized (this) { if (pending[kind] == tag) pending[kind] = 0; }
+            return false;
         }
-    }
 
-    private static Object coverFile(String coverUrl) {
-        try {
-            java.io.File f = coverFileFor(coverUrl);
-            if (f == null) return null;
-            return f.exists() && f.length() > 0 ? f : null;
-        } catch (Throwable t) {
-            Logs.d(TAG, "neg coverFile failed: " + t);
-            return null;
-        }
-    }
-
-    /**
-     * 构造 kotlin.Pair —— 不能用 Class.forName("kotlin.Pair")：负一屏里 Pair 被 R8 改名成 sy0 之类，
-     * 所以从已有的 Pair 实例（y90.c 的静态缓存 i 字段里就有）拿它的运行时 Class。
-     */
-    private static Object kotlinPair(ClassLoader cl, Object a, Object b) throws Exception {
-        Class<?> pc = null;
-        try {
-            Class<?> yc = Class.forName("y90.c", false, cl);
-            for (Field fd : yc.getDeclaredFields()) {
-                if ("i".equals(fd.getName())) {
-                    fd.setAccessible(true);
-                    Object ex = fd.get(null);
-                    if (ex != null) pc = ex.getClass();
-                    break;
-                }
+        private synchronized int consume(int tag) {
+            if (tag == 0) return -1; // unsolicited push
+            for (int k = 0; k < pending.length; k++) {
+                if (pending[k] == tag) { pending[k] = 0; return k; }
             }
-        } catch (Throwable ignored) { }
-        if (pc == null) pc = Class.forName("kotlin.Pair", false, cl);
-        return pc.getConstructor(Object.class, Object.class).newInstance(a, b);
-    }
-
-    /** 诊断：MusicDataManager.onMusicEventUpdate(sid, ?, MusicEvent) 是否被调、sid 是否匹配。 */
-    private static void hookEventUpdate(XposedEntry mod, final ClassLoader cl, List<HookHandle> handles) {
-        try {
-            Class<?> c = Class.forName(CLS_DATA_MGR, false, cl);
-            for (Method m : c.getDeclaredMethods()) {
-                if ("onMusicEventUpdate".equals(m.getName()) && m.getParameterCount() == 3) {
-                    m.setAccessible(true);
-                    handles.add(mod.hook(m).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(new Hooker() {
-                        @Override
-                        public Object intercept(Chain chain) throws Throwable {
-                            try {
-                                Object a0 = chain.getArg(0);
-                                Object a2 = chain.getArg(2);
-                                Logs.d(TAG, "neg onMusicEventUpdate sid=" + a0 + " event="
-                                        + (a2 == null ? null : a2.getClass().getSimpleName()));
-                            } catch (Throwable ignored) { }
-                            return chain.proceed();
-                        }
-                    }));
-                    Logs.i(TAG, "neg screen: hooked onMusicEventUpdate");
-                    return;
-                }
-            }
-            Logs.w(TAG, "neg screen: onMusicEventUpdate not found");
-        } catch (Throwable t) {
-            Logs.w(TAG, "neg screen: hook onMusicEventUpdate failed: " + t);
+            return -2; // expired request or another binding
         }
-    }
 
-    /**
-     * 负一屏进程：监听 system_server 回的 ACTION_INFO 广播（当前播放信息），
-     * 用它构造 MusicEvent 分发给 compose.f 里 sid=99 的 observer。
-     */
-    private static void registerInfoReceiver(Context ctx) {
-        try {
-            if (ctx == null) ctx = appContext();
-            if (ctx == null) { Logs.w(TAG, "neg screen: no ctx for info receiver"); return; }
-            sCtx = ctx;
-            if (sInfoRecv != null) return;
-            android.content.BroadcastReceiver r = new android.content.BroadcastReceiver() {
-                @Override
-                public void onReceive(Context c, Intent it) {
-                    try {
-                        onInfoReceived(it);
-                    } catch (Throwable t) {
-                        Logs.d(TAG, "neg onInfoReceived failed: " + t);
-                    }
-                }
-            };
-            android.content.IntentFilter f = new android.content.IntentFilter(Transport.ACTION_INFO);
+        @Override public void onReceive(Context c, Intent i) {
             try {
-                ctx.registerReceiver(r, f, Context.RECEIVER_EXPORTED);
-            } catch (Throwable t) {
-                ctx.registerReceiver(r, f);
-            }
-            sInfoRecv = r;
-            Logs.i(TAG, "neg screen: info receiver registered");
-        } catch (Throwable t) {
-            Logs.w(TAG, "neg screen: register info receiver failed: " + t);
+                if (i == null || !Transport.ACTION_INFO.equals(i.getAction()) || !Transport.fromSystem(this, context)
+                        || !enabledNow()) return;
+                int kind = consume(i.getIntExtra(Transport.EXTRA_TAG, 0));
+                long seq = i.getLongExtra(Transport.EXTRA_SEQ, 0);
+                if (kind == -2 || (seq > 0 && seq < sequence)) return;
+                if (seq > 0) sequence = seq;
+                Frame frame = new Frame(i, last);
+                boolean newKey = last == null || !frame.track.equals(last.track)
+                        || !Objects.equals(frame.cover, last.cover);
+                if (newKey) {
+                    coverVersion++;
+                    loading = false;
+                    if (last == null || !frame.track.equals(last.track)) {
+                        artAttempts = 0;
+                        lastArt = 0;
+                    }
+                }
+                byte[] bytes = i.getByteArrayExtra(Transport.EXTRA_ART);
+                if (frame.cover != null && frame.url == null && (newKey || CoverCache.valid(bytes))) {
+                    loading = true;
+                    final int version = ++coverVersion;
+                    covers.load(frame.cover, CoverCache.valid(bytes) ? bytes : null,
+                            url -> coverReady(version, url));
+                }
+                boolean initial = last == null || kind == FULL || frame.live != last.live;
+                boolean song = initial || !frame.sameSong(last);
+                boolean state = initial || frame.state != last.state;
+                last = frame;
+                dispatch(frame, song, state, true);
+                if (kind != ART) requestMissingArt();
+            } catch (Throwable t) { Logs.d(TAG, "neg info failed: " + t); }
         }
-    }
 
-    private static Object sInfoRecv;
-    /** 负一屏进程的 Context（f.e(99)/setSelectedMusicSource 时记下，用于写封面文件）。 */
-    private static volatile Context sCtx;
-    /** 最近一次见过的 compose.f 实例（用于分发给 observer） */
-    private static volatile Object sAdapterF;
-    private static ClassLoader sCl;
+        void release() {
+            synchronized (LOCK) { if (active == this) detachLocked(); }
+        }
 
-    private static void onInfoReceived(Intent it) {
-        if (it == null) return;
-        Object f = sAdapterF;
-        ClassLoader cl = sCl;
-        if (f == null || cl == null) { Logs.d(TAG, "neg info: no adapter f"); return; }
-        int st = it.getIntExtra(Transport.EXTRA_STATE, -1);
-        String title = it.getStringExtra(Transport.EXTRA_TITLE);
-        String artist = it.getStringExtra(Transport.EXTRA_ARTIST);
-        long dur = it.getLongExtra(Transport.EXTRA_DURATION, 0);
-        long pos = it.getLongExtra(Transport.EXTRA_POSITION, 0);
-        Logs.d(TAG, "neg info: title=" + title + " artist=" + artist + " state=" + st);
-        try {
-            String cover = it.getStringExtra(Transport.EXTRA_COVER);
-            byte[] art = it.getByteArrayExtra(Transport.EXTRA_ART);
-            if (art != null && art.length > 0) saveCover(art, cover);
-            else if (cover != null && !cover.isEmpty()) {
-                // 这次 INFO 没带封面字节（进度刷新不带图）。如果本地还没有这张图
-                // （刚重启的负一屏、或这首歌的封面之前没拿到），就让 system_server 强制补发一次。
-                String k = md5(cover);
-                if (!sCovers.containsKey(k)) wantArt(cover, k);
-            }
-            // 原厂 y90.c$a.call() 会用 OkHttp 按 URL 下载封面（不是 http/https 直接抛异常），
-            // 所以给它的 coverUrl 要是 http: 我们自己起个 127.0.0.1 的小服务把封面吐出去，
-            // 下载/缓存/解码/模糊背景全部由原厂完成。
-            String httpCover = coverToHttp(cover);
-            Object song = buildSong(cl, title, artist, dur, pos, httpCover);
-            if (song != null) {
-                dispatchEvent(f, SID, EVENT_PLAY_SONG_CHANGED, newEvent(cl, "PlaySongChanged",
-                        new Class<?>[]{song.getClass()}, new Object[]{song}));
-            }
-            dispatchEvent(f, SID, EVENT_PLAY_STATE_CHANGED, newEvent(cl, "PlayStateChanged",
-                    new Class<?>[]{int.class}, new Object[]{mapPlayState(st)}));
-            // 进度：data 观察者（f.c）收 MusicDataResult$SongTime(Pair<curTime, duration>)
+        private void requestMissingArt() {
+            Frame frame = last;
+            if (frame == null || !frame.live || loading || frame.url != null || artAttempts >= 2
+                    || (frame.cover == null && (frame.title == null || frame.title.isEmpty()))) return;
+            long now = SystemClock.elapsedRealtime();
+            if (artAttempts > 0 && now - lastArt < 3000) return;
+            artAttempts++;
+            lastArt = now;
+            request(ART);
+        }
+
+        private void coverReady(int version, String url) {
             try {
-                Object stRes = buildSongTime(cl, pos, dur);
-                if (stRes != null) dispatchData(f, SID, DATA_SONG_TIME, stRes);
-            } catch (Throwable t) {
-                Logs.d(TAG, "neg songTime dispatch failed: " + t);
+                if (version != coverVersion || !enabledNow() || last == null) return;
+                loading = false;
+                if (url == null) { requestMissingArt(); return; }
+                last.url = url;
+                dispatch(last, true, false, false);
+            } catch (Throwable t) { Logs.d(TAG, "neg cover update failed: " + t); }
+        }
+
+        private void dispatch(Frame frame, boolean song, boolean state, boolean time) throws Exception {
+            if (dispatching || active != this) return;
+            Object[] eventTargets = observers(events), dataTargets = observers(data);
+            if (changed(previousEvents, eventTargets)) {
+                previousEvents = remember(eventTargets);
+                song = state = true;
             }
-        } catch (Throwable t) {
-            Logs.d(TAG, "neg info dispatch failed: " + t);
+            if (changed(previousData, dataTargets)) {
+                previousData = remember(dataTargets);
+                time = true;
+            }
+            dispatching = true;
+            try {
+                if (song && eventTargets.length != 0) {
+                    Object item = buildSong(cl, frame.track, frame.title, frame.artist, frame.duration,
+                            frame.position, frame.url);
+                    if (item != null) send(eventTargets, EVENT_PLAY_SONG_CHANGED,
+                            newEvent(cl, "PlaySongChanged", new Class<?>[]{item.getClass()}, new Object[]{item}));
+                }
+                if (state && eventTargets.length != 0) send(eventTargets, EVENT_PLAY_STATE_CHANGED,
+                        newEvent(cl, "PlayStateChanged", new Class<?>[]{int.class}, new Object[]{frame.state}));
+                if (time && dataTargets.length != 0) send(dataTargets, DATA_SONG_TIME, songTime(frame));
+            } finally {
+                if ((song || state) && eventTargets.length != 0) lastEvent = SystemClock.elapsedRealtime();
+                dispatching = false;
+            }
+        }
+
+        private Object songTime(Frame frame) throws Exception {
+            // Resolve the obfuscated Pair class from SongTime, not a cover-loader singleton.
+            if (pairCtor == null) {
+                Class<?> sc = Class.forName(
+                        "com.oplus.assistantscreen.card.supermusic.plugin.service.api.MusicDataResult$SongTime",
+                        false, cl);
+                Constructor<?> found = null;
+                for (Constructor<?> ctor : sc.getConstructors()) {
+                    if (ctor.getParameterCount() != 1) continue;
+                    if (found != null) throw new NoSuchMethodException("ambiguous SongTime(Pair)");
+                    found = ctor;
+                }
+                if (found != null) {
+                    timeCtor = found;
+                    pairCtor = found.getParameterTypes()[0].getConstructor(Object.class, Object.class);
+                }
+                if (pairCtor == null) throw new NoSuchMethodException("SongTime(Pair)");
+            }
+            return timeCtor.newInstance(pairCtor.newInstance(frame.position, frame.duration));
+        }
+
+        private void send(Object[] observers, int code, Object payload) {
+            for (Object o : observers) {
+                if (active != this) return;
+                try {
+                    Method inv = o.getClass().getMethod("invoke", Object.class, Object.class);
+                    inv.setAccessible(true);
+                    inv.invoke(o, code, payload);
+                } catch (Throwable t) { Logs.d(TAG, "neg observer failed: " + t); }
+            }
         }
     }
 
@@ -342,174 +395,7 @@ final class NegScreenHook {
         return 0;
     }
 
-    /**
-     * 把封面 JPEG 写到负一屏自己的 files/image（同 uid，能写；FileProvider 也只放行 image/ 目录）。
-     * 文件名按 coverUrl 的 md5 区分：换歌后 URI 跟着变，图片加载库才会重新加载
-     * （固定文件名会被按 URI 缓存 → 封面不刷新）。
-     */
-    // ---------- 本地封面 HTTP 服务（只给原厂 OkHttp 下载用） ----------
-
-    private static final java.util.Map<String, byte[]> sCovers =
-            new java.util.concurrent.ConcurrentHashMap<String, byte[]>();
-    private static volatile int sHttpPort = -1;
-
-    /** 把我们的 fkmedia://cover/... 换成 http://127.0.0.1:<port>/<md5>.jpg。 */
-    private static String coverToHttp(String cover) {
-        try {
-            if (cover == null || !cover.startsWith("fkmedia://cover")) return cover;
-            if (sHttpPort < 0) startCoverServer();
-            if (sHttpPort <= 0) return cover;
-            return "http://127.0.0.1:" + sHttpPort + "/" + md5(cover) + ".jpg";
-        } catch (Throwable t) {
-            Logs.d(TAG, "neg coverToHttp failed: " + t);
-            return cover;
-        }
-    }
-
-    private static synchronized void startCoverServer() {
-        if (sHttpPort >= 0) return;
-        try {
-            // 固定端口：URL 稳定 → 原厂 OkHttp 的封面缓存（按 URL 的 md5 命名）重启后仍然命中，
-            // 不用重新下载。绑不上（被占）再退回随机端口。
-            java.net.ServerSocket ss = null;
-            try {
-                ss = new java.net.ServerSocket(48765, 8,
-                        java.net.InetAddress.getByName("127.0.0.1"));
-            } catch (Throwable ignored) { }
-            if (ss == null) {
-                ss = new java.net.ServerSocket(0, 8,
-                        java.net.InetAddress.getByName("127.0.0.1"));
-            }
-            final java.net.ServerSocket ssF = ss;
-            sHttpPort = ssF.getLocalPort();
-            Thread th = new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    while (true) {
-                        try {
-                            final java.net.Socket s = ssF.accept();
-                            // 每个连接单独处理：慢客户端 / 长连接不会把 accept 循环堵死
-                            Thread c = new Thread(new Runnable() {
-                                @Override
-                                public void run() {
-                                    try {
-                                        s.setSoTimeout(2000);
-                                        serve(s);
-                                    } catch (Throwable t) {
-                                        Logs.d(TAG, "neg cover http serve failed: " + t);
-                                    } finally {
-                                        try { s.close(); } catch (Throwable ignored) { }
-                                    }
-                                }
-                            }, "fkmedia-cover-http-conn");
-                            c.setDaemon(true);
-                            c.start();
-                        } catch (Throwable t) {
-                            Logs.d(TAG, "neg cover http accept failed: " + t);
-                        }
-                    }
-                }
-            }, "fkmedia-cover-http");
-            th.setDaemon(true);
-            th.start();
-            Logs.i(TAG, "neg cover http server on 127.0.0.1:" + sHttpPort);
-        } catch (Throwable t) {
-            sHttpPort = -1;
-            Logs.w(TAG, "neg cover http server failed: " + t);
-        }
-    }
-
-    private static void serve(java.net.Socket s) throws Exception {
-        s.setSoTimeout(2000);
-        java.io.InputStream in = s.getInputStream();
-        java.io.OutputStream out = s.getOutputStream();
-        // 读请求行
-        StringBuilder line = new StringBuilder();
-        int b;
-        while ((b = in.read()) != -1 && b != '\n' && line.length() < 512) line.append((char) b);
-        String request = line.toString().trim();
-        String path = "/";
-        String[] parts = request.split(" ");
-        if (parts.length >= 2) path = parts[1];
-        String key = path.startsWith("/") ? path.substring(1) : path;
-        int dot = key.indexOf('.');
-        if (dot > 0) key = key.substring(0, dot);
-        byte[] body = sCovers.get(key);
-        if (body == null) {
-            out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    .getBytes("US-ASCII"));
-            out.flush();
-            Logs.d(TAG, "neg cover http 404 " + key);
-            return;
-        }
-        String head = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: "
-                + body.length + "\r\nConnection: close\r\n\r\n";
-        out.write(head.getBytes("US-ASCII"));
-        out.write(body);
-        out.flush();
-        Logs.d(TAG, "neg cover http 200 " + key + " " + body.length + "B");
-    }
-
-    /** 上次请求补发封面的时间（按 coverUrl），避免每次都发 REQ_INFO。 */
-    private static final java.util.Map<String, Long> sWantAt =
-            new java.util.concurrent.ConcurrentHashMap<String, Long>();
-
-    /** 每首歌最多补几次（歌本身就没封面时，别一直每 3 秒发 REQ_INFO）。 */
-    private static final java.util.Map<String, Integer> sWantCount =
-            new java.util.concurrent.ConcurrentHashMap<String, Integer>();
-
-    private static void wantArt(String coverUrl, String key) {
-        try {
-            Context c = sCtx != null ? sCtx : appContext();
-            if (c == null) return;
-            long now = SystemClock.elapsedRealtime();
-            Long last = sWantAt.get(key);
-            if (last != null && now - last < 3000) return;
-            Integer n = sWantCount.get(key);
-            if (n != null && n >= 3) return;
-            sWantAt.put(key, now);
-            sWantCount.put(key, n == null ? 1 : n + 1);
-            Transport.reqInfo(c, SID, true);
-            Logs.i(TAG, "neg cover missing -> req INFO with art");
-        } catch (Throwable t) {
-            Logs.d(TAG, "wantArt failed: " + t);
-        }
-    }
-
-    private static void saveCover(byte[] art, String coverUrl) {
-        try {
-            if (coverUrl != null && coverUrl.startsWith("fkmedia://cover")) {
-                sCovers.put(md5(coverUrl), art);
-            }
-            java.io.File f = coverFileFor(coverUrl);
-            if (f == null) { Logs.d(TAG, "neg saveCover: no ctx"); return; }
-            java.io.FileOutputStream o = new java.io.FileOutputStream(f);
-            o.write(art);
-            o.close();
-            Logs.d(TAG, "neg saveCover " + art.length + " bytes -> " + f.getName());
-        } catch (Throwable t) {
-            Logs.d(TAG, "neg saveCover failed: " + t);
-        }
-    }
-
-
-    private static String md5(String s) {
-        try {
-            java.security.MessageDigest md = java.security.MessageDigest.getInstance("MD5");
-            byte[] d = md.digest(s.getBytes("UTF-8"));
-            StringBuilder sb = new StringBuilder();
-            for (byte b : d) {
-                String h = Integer.toHexString(b & 0xff);
-                if (h.length() == 1) sb.append('0');
-                sb.append(h);
-            }
-            return sb.toString();
-        } catch (Throwable t) {
-            return String.valueOf(s.hashCode());
-        }
-    }
-
-    private static Object buildSong(ClassLoader cl, String title, String artist, long dur, long pos,
+    private static Object buildSong(ClassLoader cl, String track, String title, String artist, long dur, long pos,
                                     String cover) {
         try {
             java.lang.reflect.Constructor<?> ctor = Class.forName(
@@ -519,61 +405,12 @@ final class NegScreenHook {
                     int.class, long.class, long.class, java.util.List.class);
             String t = title == null ? "" : title;
             String a = artist == null ? "" : artist;
-            return ctor.newInstance(String.valueOf(t.hashCode()), 0, t, a,
+            return ctor.newInstance(track, 0, t, a,
                     cover == null ? "" : cover, 0,
                     Math.max(dur, 0), Math.max(pos, 0), java.util.Collections.emptyList());
         } catch (Throwable t) {
             Logs.d(TAG, "neg buildSong failed: " + t);
             return null;
-        }
-    }
-
-    /** 数据事件码：MusicDataType.DATA_SONG_TIME */
-    private static final int DATA_SONG_TIME = 0x100;
-
-    /** MusicDataResult$SongTime(kotlin.Pair(curTime:Long, duration:Long)) */
-    private static Object buildSongTime(ClassLoader cl, long cur, long dur) {
-        try {
-            Object pair = kotlinPair(cl,
-                    Long.valueOf(Math.max(cur, 0)), Long.valueOf(Math.max(dur, 0)));
-            Class<?> sc = Class.forName(
-                    "com.oplus.assistantscreen.card.supermusic.plugin.service.api.MusicDataResult$SongTime",
-                    false, cl);
-            for (java.lang.reflect.Constructor<?> ctor : sc.getConstructors()) {
-                if (ctor.getParameterCount() == 1) {
-                    return ctor.newInstance(pair);
-                }
-            }
-            return null;
-        } catch (Throwable t) {
-            Logs.d(TAG, "neg buildSongTime failed: " + t);
-            return null;
-        }
-    }
-
-    /** 只发给 data 观察者（f 的字段 c 这张 map）。 */
-    private static void dispatchData(Object f, int sid, int dataCode, Object result) {
-        try {
-            if (f == null) return;
-            Field fd = f.getClass().getDeclaredField("c");
-            fd.setAccessible(true);
-            Object map = fd.get(f);
-            if (!(map instanceof java.util.Map)) return;
-            Object vec = ((java.util.Map<?, ?>) map).get(sid);
-            if (!(vec instanceof Iterable)) return;
-            for (Object o : (Iterable<?>) vec) {
-                try {
-                    Method inv = o.getClass().getMethod("invoke", Object.class, Object.class);
-                    inv.setAccessible(true);
-                    inv.invoke(o, dataCode, result);
-                } catch (Throwable t) {
-                    Logs.d(TAG, "neg dispatchData invoke failed: " + t);
-                }
-            }
-            Logs.d(TAG, "neg dispatchData code=" + dataCode + " -> result="
-                    + result.getClass().getSimpleName());
-        } catch (Throwable t) {
-            Logs.d(TAG, "neg dispatchData failed: " + t);
         }
     }
 
@@ -585,124 +422,13 @@ final class NegScreenHook {
         return c.getConstructor(types).newInstance(args);
     }
 
-    /**
-     * 事件分发的两个参数是 (事件码, MusicEvent)，不是 (sid, MusicEvent)：
-     * sid 在注册 observer 时已捕获进 lambda 里（f.b(l, sid) 时），
-     * 这里只需要按 sid 取到 observer 再传事件码。
-     */
-    @SuppressWarnings("unchecked")
-    private static void dispatchEvent(Object f, int sid, int eventCode, Object event) {
-        try {
-            if (f == null) return;
-            for (Field fd : f.getClass().getDeclaredFields()) {
-                if (fd.getType() != java.util.concurrent.ConcurrentHashMap.class) continue;
-                fd.setAccessible(true);
-                Object map = fd.get(f);
-                if (!(map instanceof java.util.Map)) continue;
-                Object vec = ((java.util.Map<?, ?>) map).get(sid);
-                if (!(vec instanceof Iterable)) continue;
-                int cnt = 0;
-                for (Object o : (Iterable<?>) vec) {
-                    cnt++;
-                    Logs.d(TAG, "neg dispatch observer " + o.getClass().getName());
-                    // 不能用 instanceof kotlin.jvm.functions.Function2：
-                    // 模块的 classloader 与负一屏的 classloader 不同，同一个 Kotlin 接口会被看作不同类型。
-                    // 直接反射找 invoke(Object, Object) 调，跨 classloader 也能通。
-                    try {
-                        Method inv = o.getClass().getMethod("invoke", Object.class, Object.class);
-                        inv.setAccessible(true);
-                        inv.invoke(o, eventCode, event);
-                    } catch (Throwable t) {
-                        Throwable c1 = t.getCause() != null ? t.getCause() : t;
-                        Logs.d(TAG, "neg dispatch invoke failed: " + t + " cause=" + c1);
-                    }
-                }
-                Logs.d(TAG, "neg dispatch " + event.getClass().getSimpleName()
-                        + " map=" + fd.getName() + " observers=" + cnt);
-            }
-        } catch (Throwable t) {
-            Logs.d(TAG, "neg dispatch failed: " + t);
-        }
-        // directEvent 是兜底：observer 分发已生效（日志 neg onMusicEventUpdate sid=99）就不再重复调，
-        // 否则同一条事件会被消费两次，负一屏会重复刷新/循环。
+    private static int sourceId(Object source) {
+        try { return ((Number) source.getClass().getMethod("getId").invoke(source)).intValue(); }
+        catch (Throwable ignored) { return -1; }
     }
 
-    /** 兜底：observer 分发没命中时，直接反射 MusicDataManager.onMusicEventUpdate(sid, eventCode, event)。 */
-    private static void directEvent(int eventCode, Object event) {
-        try {
-            ClassLoader cl = sCl;
-            if (cl == null) return;
-            Class<?> mgrCls = Class.forName(CLS_DATA_MGR, false, cl);
-            Field inst = mgrCls.getDeclaredField("instance");
-            inst.setAccessible(true);
-            Object mgr = inst.get(null);
-            if (mgr == null) return;
-            Method m = mgrCls.getDeclaredMethod("onMusicEventUpdate",
-                    int.class, int.class, Class.forName(
-                            "com.oplus.assistantscreen.card.supermusic.plugin.service.api.MusicEvent",
-                            false, cl));
-            m.setAccessible(true);
-            m.invoke(mgr, SID, eventCode, event);
-            Logs.d(TAG, "neg direct onMusicEventUpdate code=" + eventCode
-                    + " event=" + event.getClass().getSimpleName());
-        } catch (Throwable t) {
-            Logs.d(TAG, "neg direct failed: " + t);
-        }
-    }
-
-    /** 诊断：负一屏卡片按钮 playNext/playPre 是否被按。 */
-    private static void hookCardButtons(XposedEntry mod, final ClassLoader cl, List<HookHandle> handles) {
-        try {
-            Class<?> c = Class.forName(
-                    "com.oplus.assistantscreen.card.supermusic.provider.MusicAggregateCardDelegate", false, cl);
-            for (Method m : c.getDeclaredMethods()) {
-                if (("playNext".equals(m.getName()) || "playPre".equals(m.getName()))
-                        && m.getParameterCount() == 0) {
-                    m.setAccessible(true);
-                    final String nm = m.getName();
-                    handles.add(mod.hook(m).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(new Hooker() {
-                        @Override
-                        public Object intercept(Chain chain) throws Throwable {
-                            try {
-                                Logs.i(TAG, "neg screen: card button " + nm);
-                                Object self = chain.getThisObject();
-                                Object data = fieldOfType(self, "com.oplus.assistantscreen.card.supermusic.data.MusicCardData");
-                                if (data != null) {
-                                    Object src = data.getClass().getMethod("getMusicSource").invoke(data);
-                                    Logs.d(TAG, "neg screen: card source=" + pkgOf(src));
-                                }
-                            } catch (Throwable ignored) { }
-                            return chain.proceed();
-                        }
-                    }));
-                }
-            }
-            Logs.i(TAG, "neg screen: hooked card buttons");
-        } catch (Throwable t) {
-            Logs.w(TAG, "neg screen: hook card buttons failed: " + t);
-        }
-    }
-
-    private static Object fieldOfType(Object obj, String typeName) {
-        try {
-            for (Field f : obj.getClass().getDeclaredFields()) {
-                if (typeName.equals(f.getType().getName())) {
-                    f.setAccessible(true);
-                    return f.get(obj);
-                }
-            }
-        } catch (Throwable ignored) { }
-        return null;
-    }
-
-    /** src（bean MusicSource）是不是我们自己那个 FKMedia 源（appPackage 或 id）。 */
     private static boolean isSelf(Object src) {
-        if (src == null) return false;
-        try {
-            Object id = src.getClass().getMethod("getId").invoke(src);
-            if (id instanceof Number && ((Number) id).intValue() == SID) return true;
-        } catch (Throwable ignored) { }
-        return "com.neoruaa.meilox".equals(pkgOf(src));
+        return src != null && Transport.PKG.equals(pkgOf(src));
     }
 
     /** 用户切音源时 setSelectedMusicSource(source, p2, p3)：切到 FKMedia 时主动拉一次播放信息。 */
@@ -721,37 +447,22 @@ final class NegScreenHook {
             handles.add(mod.hook(target).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(new Hooker() {
                 @Override
                 public Object intercept(Chain chain) throws Throwable {
-                    Object src = null;
-                    boolean me = false;
-                    Context ctx = null;
+                    Object result = chain.proceed();
                     try {
-                        src = chain.getArg(0);
-                        Logs.d(TAG, "neg screen: setSelectedMusicSource(" + pkgOf(src) + ")");
-                        // 切到 FKMedia 时，负一屏未必会再去调 f.e(99)（取决于 UI 时机），
-                        // 这里主动记住 compose.f 实例并要一次当前播放信息，保证卡片能刷新。
-                        Object mgr = chain.getThisObject();
-                        Object f = null;
-                        for (Field fld : mgr.getClass().getDeclaredFields()) {
-                            if ("musicProxy".equals(fld.getName())) {
-                                fld.setAccessible(true);
-                                f = fld.get(mgr);
-                                break;
+                        Object source = chain.getArg(0);
+                        if (isSelf(source) && enabled()) {
+                            otherSelected = false;
+                            Object f = fieldByName(chain.getThisObject(), "musicProxy");
+                            Binding b = f == null ? active : bind(f, cl);
+                            if (b != null) b.request(FULL);
+                        } else {
+                            synchronized (LOCK) {
+                                otherSelected = source != null && !isSelf(source);
+                                if (active != null) detachLocked();
                             }
                         }
-                        if (f != null) {
-                            sAdapterF = f;
-                            sCl = cl;
-                            ctx = contextOf(f);
-                            registerInfoReceiver(ctx);
-                        }
-                        me = isSelf(src);
-                    } catch (Throwable ignored) { }
-                    // proceed 只能调一次（异常路径里再调一次会让 setSelectedMusicSource 执行两遍）
-                    Object r = chain.proceed();
-                    try {
-                        if (me && ctx != null) Transport.reqInfo(ctx, SID);
-                    } catch (Throwable ignored) { }
-                    return r;
+                    } catch (Throwable t) { Logs.d(TAG, "neg source selection failed: " + t); }
+                    return result;
                 }
             }));
             Logs.i(TAG, "neg screen: hooked setSelectedMusicSource");
@@ -777,8 +488,7 @@ final class NegScreenHook {
                     public Object intercept(Chain chain) throws Throwable {
                         Object ret = chain.proceed();
                         try {
-                            if (enabled()) appendSelf(ret, cl);
-                            else removeSelf(ret);
+                            appendSelf(ret, cl);
                         } catch (Throwable t) {
                             Logs.w(TAG, "neg screen: append source failed: " + t);
                         }
@@ -820,9 +530,7 @@ final class NegScreenHook {
                 public Object intercept(Chain chain) throws Throwable {
                     Object ret = chain.proceed();
                     try {
-                        Logs.d(TAG, "neg screen: getMusicSourceList -> " + (ret == null ? null : ret.getClass().getSimpleName()));
-                        if (enabled()) appendSelf(ret, cl);
-                        else removeSelf(ret);
+                        appendSelf(ret, cl);
                     } catch (Throwable t) {
                         Logs.w(TAG, "neg screen: append source failed: " + t);
                     }
@@ -835,46 +543,67 @@ final class NegScreenHook {
         }
     }
 
-    /** 开关关掉后，把 FKMedia 从缓存过的音源列表里摘掉（列表是 lazy 缓存，不清就一直留着）。 */
     private static void removeSelf(Object ret) {
         if (!(ret instanceof List)) return;
-        try {
-            @SuppressWarnings("unchecked")
-            List<Object> list = (List<Object>) ret;
-            boolean changed = false;
-            for (int i = list.size() - 1; i >= 0; i--) {
-                Object o = list.get(i);
-                if (o == null) continue;
-                try {
-                    Object pkg = o.getClass().getMethod("getAppPackage").invoke(o);
-                    if (Transport.PKG.equals(pkg)) { list.remove(i); changed = true; }
-                } catch (Throwable ignored) { }
-            }
-            if (changed) Logs.i(TAG, "neg screen: FKMedia source removed (switch off)");
-        } catch (Throwable t) {
-            Logs.d(TAG, "neg screen: removeSelf failed: " + t);
+        synchronized (LOCK) {
+            try {
+                @SuppressWarnings("unchecked") List<Object> list = (List<Object>) ret;
+                for (int i = list.size() - 1; i >= 0; --i) {
+                    if (owns(list.get(i))) list.remove(i);
+                }
+            } catch (Throwable ignored) {}
         }
     }
 
-    /** 往返回的列表里追加 FKMedia 的 MusicSource（bean）；已有则跳过。 */
+    // Identity-based ownership: remove only instances this module synthetically inserted,
+    // never a native source that also has id 99 or the target package name.
+    private static boolean owns(Object item) {
+        for (int n = owned.size() - 1; n >= 0; --n) {
+            Object ref = owned.get(n).get();
+            if (ref == null) owned.remove(n);
+            else if (ref == item) return true;
+        }
+        return false;
+    }
+
+    @SuppressWarnings("unchecked")
     private static void appendSelf(Object ret, ClassLoader cl) throws Exception {
         if (!(ret instanceof List)) return;
-        @SuppressWarnings("unchecked")
         List<Object> list = (List<Object>) ret;
-        for (Object o : list) {
-            if (o == null) continue;
-            try {
-                Object pkg = o.getClass().getMethod("getAppPackage").invoke(o);
-                if (Transport.PKG.equals(pkg)) return;
-            } catch (Throwable ignored) { }
+        int epoch = generation;
+        if (!enabled()) { removeSelf(list); return; }
+        synchronized (LOCK) {
+            if (epoch != generation) return;
+            boolean present = false;
+            for (Object o : list) {
+                if (o == null) continue;
+                if (owns(o)) { present = true; continue; }
+                if (isSelf(o) || Transport.PKG.equals(pkgOf(o))) {
+                    // Host already supplies this source or package: do not inject/remove it.
+                    nativeSource = true;
+                    if (active != null) detachLocked();
+                    return;
+                }
+            }
+            nativeSource = false;
+            if (!present) {
+                Constructor<?> ctor = Class.forName(CLS_BEAN, false, cl).getConstructor(int.class,
+                        String.class, int.class, String.class, boolean.class, boolean.class,
+                        boolean.class, boolean.class, List.class);
+                Object bean = ctor.newInstance(SID, NAME, 0, Transport.PKG, true, true, true, true,
+                        java.util.Collections.emptyList());
+                list.add(bean);
+                while (owned.size() >= 8) owned.remove(0);
+                owned.add(new WeakReference<>(bean));
+            }
+            for (int n = injected.size() - 1; n >= 0; n--) {
+                List<?> cached = injected.get(n).get();
+                if (cached == list) return;
+                if (cached == null) injected.remove(n);
+            }
+            if (injected.size() >= 8) injected.remove(0);
+            injected.add(new WeakReference<>(list));
         }
-        Class<?> bean = Class.forName(CLS_BEAN, false, cl);
-        Constructor<?> ctor = bean.getConstructor(int.class, String.class, int.class, String.class,
-                boolean.class, boolean.class, boolean.class, boolean.class, List.class);
-        Object item = ctor.newInstance(SID, NAME, 0, Transport.PKG, true, true, true, true,
-                java.util.Collections.emptyList());
-        list.add(item);
-        Logs.i(TAG, "neg screen: FKMedia source appended");
     }
 
     /**
@@ -898,30 +627,15 @@ final class NegScreenHook {
                 return;
             }
             target.setAccessible(true);
-            final Class<?> mgrCls = mgr;
             handles.add(mod.hook(target).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(new Hooker() {
                 @Override
                 public Object intercept(Chain chain) throws Throwable {
-                    Logs.d(TAG, "neg screen: getActiveMusicSource called");
                     Object ret = chain.proceed();
                     try {
-                        if (!enabled()) return ret;
-                        if (ret != null && Transport.PKG.equals(pkgOf(ret))) return ret;
-                        // 只有「用户选中的音源就是 FKMedia」时才把活动源判成 FKMedia；
-                        // 用户切到 OPPO 音乐等别的源时要尊重用户选择（否则会被强行切回去）。
-                        Object cur = fieldByName(chain.getThisObject(), "mCurrentSelectedSource");
-                        boolean curIsSelf = cur != null && Transport.PKG.equals(pkgOf(cur));
-                        if (!curIsSelf) {
-                            Logs.d(TAG, "neg screen: active source keep " + pkgOf(ret)
-                                    + " (selected=" + pkgOf(cur) + ")");
-                            return ret;
-                        }
-                        Object self = findSelf(mgrCls, chain.getThisObject(), cl);
-                        if (self != null && hasMeiloxSession(chain.getThisObject(), cl)) {
-                            Logs.d(TAG, "neg screen: active source -> FKMedia (was " + pkgOf(ret) + ")");
-                            return self;
-                        }
-                        Logs.d(TAG, "neg screen: active source keep " + pkgOf(ret) + " self=" + (self != null));
+                        if (!enabled() || nativeSource || isSelf(ret)) return ret;
+                        Object mgr = chain.getThisObject();
+                        Object selected = fieldByName(mgr, "mCurrentSelectedSource");
+                        if (isSelf(selected) && hasMeiloxSession(mgr, cl)) return selected;
                     } catch (Throwable t) {
                         Logs.d(TAG, "neg screen: active source failed: " + t);
                     }
@@ -955,29 +669,6 @@ final class NegScreenHook {
         }
     }
 
-    /** 从 MusicDataManager 的音源列表里找到 FKMedia 的 MusicSource 对象。 */
-    private static Object findSelf(Class<?> mgrCls, Object mgr, ClassLoader cl) {
-        try {
-            Method getter = mgrCls.getDeclaredMethod("getMusicSourceList");
-            getter.setAccessible(true);
-            Object list = getter.invoke(mgr);
-            if (list instanceof List) {
-                for (Object o : (List<?>) list) {
-                    if (o != null && Transport.PKG.equals(pkgOf(o))) return o;
-                }
-            }
-        } catch (Throwable ignored) { }
-        try {
-            Class<?> bean = Class.forName(CLS_BEAN, false, cl);
-            Constructor<?> ctor = bean.getConstructor(int.class, String.class, int.class, String.class,
-                    boolean.class, boolean.class, boolean.class, boolean.class, List.class);
-            return ctor.newInstance(SID, NAME, 0, Transport.PKG, true, true, true, true,
-                    java.util.Collections.emptyList());
-        } catch (Throwable t) {
-            return null;
-        }
-    }
-
     /** 负一屏的 MediaSession 列表里是否还有 MeiloX 的会话（任何 state）。 */
     private static boolean hasMeiloxSession(Object mgr, ClassLoader cl) {
         try {
@@ -991,18 +682,14 @@ final class NegScreenHook {
             Method g = msmCls.getMethod("getActiveSessions", android.content.ComponentName.class);
             Object list = g.invoke(msm, cn);
             if (!(list instanceof List)) return false;
-            int n = 0;
-            boolean found = false;
             for (Object mc : (List<?>) list) {
                 if (mc == null) continue;
-                n++;
                 try {
                     Object pkg = mc.getClass().getMethod("getPackageName").invoke(mc);
-                    if (Transport.PKG.equals(pkg)) found = true;
+                    if (Transport.PKG.equals(pkg)) return true;
                 } catch (Throwable ignored) { }
             }
-            Logs.d(TAG, "neg screen: hasMeiloxSession n=" + n + " found=" + found);
-            return found;
+            return false;
         } catch (Throwable t) {
             Logs.d(TAG, "neg screen: hasMeiloxSession failed: " + t);
             return false;
@@ -1069,7 +756,7 @@ final class NegScreenHook {
             if (!(list instanceof List)) return false;
             List<?> l = (List<?>) list;
             if (pos < 0 || pos >= l.size()) return false;
-            return Transport.PKG.equals(pkgOf(l.get(pos)));
+            return isSelf(l.get(pos));
         } catch (Throwable t) {
             return false;
         }
@@ -1114,230 +801,122 @@ final class NegScreenHook {
         }
     }
 
-    // ---------- 2) f.e(sid)：sid=99 → 返回代理控制器 ----------
+    private static Object controller(ClassLoader cl, Object f) throws Exception {
+        Class<?> ib = Class.forName(CLS_R90B, false, cl);
+        return Proxy.newProxyInstance(ib.getClassLoader(), new Class<?>[]{ib}, new Controller(f));
+    }
 
-    private static void hookComposeFactory(XposedEntry mod, final ClassLoader cl, List<HookHandle> handles) {
+    private static boolean hookComposeFactory(XposedEntry mod, final ClassLoader cl, List<HookHandle> handles) {
         try {
             Class<?> f = Class.forName(CLS_COMPOSE, false, cl);
+            Method factory = f.getDeclaredMethod("e", int.class);
+            if (!CLS_R90B.equals(factory.getReturnType().getName())) return false;
+            f.getDeclaredField("c");
+            f.getDeclaredField("d");
+            factory.setAccessible(true);
+            handles.add(mod.hook(factory).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(new Hooker() {
+                @Override public Object intercept(Chain chain) throws Throwable {
+                    if (!Integer.valueOf(SID).equals(chain.getArg(0))) return chain.proceed();
+                    try {
+                        Object adapter = chain.getThisObject();
+                        // Selection may fetch its plugin before setSelectedMusicSource returns.
+                        // Supply an inert proxy in that window, not a receiver for a native source.
+                        if (adapter != null && otherSelected && !nativeSource && enabled())
+                            return controller(cl, adapter);
+                        Binding b = bind(adapter, cl);
+                        if (b != null && b.enabledNow()) return b.proxy;
+                    } catch (Throwable t) { Logs.d(TAG, "neg proxy failed: " + t); }
+                    return chain.proceed(); // host exception propagates once, outside module catch
+                }
+            }));
+            // f.b(observer, sid) can run after the first INFO. Check actual vector contents.
             for (Method m : f.getDeclaredMethods()) {
-                if (!"e".equals(m.getName()) || m.getParameterCount() != 1
-                        || m.getParameterTypes()[0] != int.class) {
-                    continue;
-                }
-                m.setAccessible(true);
-                handles.add(mod.hook(m).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(new Hooker() {
-                    @Override
-                    public Object intercept(Chain chain) throws Throwable {
-                        int sid = ((Number) chain.getArg(0)).intValue();
-                        if (sid != SID) return chain.proceed();
-                        try {
-                            Logs.d(TAG, "neg screen: f.e(99) called");
-                            sAdapterF = chain.getThisObject();
-                            sCl = cl;
-                            Context ctx = contextOf(chain.getThisObject());
-                            registerInfoReceiver(ctx);
-                            if (!enabled(ctx)) return chain.proceed();
-                            return proxy(cl, ctx, chain.getThisObject());
-                        } catch (Throwable t) {
-                            Logs.w(TAG, "neg screen: proxy failed: " + t);
-                            return chain.proceed();
+                if (!"b".equals(m.getName()) || m.getParameterCount() != 2
+                        || m.getParameterTypes()[1] != int.class || m.getParameterTypes()[0].isPrimitive()) continue;
+                try {
+                    m.setAccessible(true);
+                    handles.add(mod.hook(m).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(new Hooker() {
+                        @Override public Object intercept(Chain chain) throws Throwable {
+                            Object result = chain.proceed();
+                            try {
+                                if (Integer.valueOf(SID).equals(chain.getArg(1))) {
+                                    Binding b = bind(chain.getThisObject(), cl);
+                                    if (b != null) b.observerAdded();
+                                }
+                            } catch (Throwable ignored) { }
+                            return result;
                         }
-                    }
-                }));
-                Logs.i(TAG, "neg screen: hooked f.e(int) for sid=" + SID);
-                return;
+                    }));
+                } catch (Throwable ignored) { }
             }
-            Logs.w(TAG, "neg screen: f.e(int) not found");
+            return true;
         } catch (Throwable t) {
-            Logs.w(TAG, "neg screen: hook f.e failed: " + t);
+            Logs.w(TAG, "neg compose unavailable: " + t);
+            return false;
         }
     }
 
-    // ---------- r90.b 代理 ----------
+    // The host can retain a proxy. Do not pin a receiver, context, adapter or cover service.
+    private static final class Controller implements InvocationHandler {
+        private final WeakReference<Object> adapter;
+        Controller(Object f) { adapter = new WeakReference<>(f); }
 
-    private static volatile Object sProxy;
-    private static volatile Object sProxyFor;
-
-    /** 缓存代理（r90.b 是无状态接口，每次 new Proxy 没必要）。 */
-    private static Object proxy(ClassLoader cl, Context ctx, Object f) throws Exception {
-        Object c = sProxy;
-        if (c != null && sProxyFor == ctx) return c;
-        synchronized (NegScreenHook.class) {
-            if (sProxy != null && sProxyFor == ctx) return sProxy;
-            Class<?> ib = Class.forName(CLS_R90B, false, cl);
-            sProxy = Proxy.newProxyInstance(ib.getClassLoader(), new Class<?>[]{ib},
-                    new Handler(ctx, f, cl));
-            sProxyFor = ctx;
-            return sProxy;
-        }
-    }
-
-    private static final class Handler implements InvocationHandler {
-        private volatile long lastE;
-        private final Context ctx;
-        private final Object f;
-        private final ClassLoader cl;
-
-        Handler(Context ctx, Object f, ClassLoader cl) {
-            this.ctx = ctx;
-            this.f = f;
-            this.cl = cl;
-        }
-
-        @Override
-        public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
-            String name = method.getName();
-            if ("toString".equals(name)) return "FKMediaNegController";
-            if ("hashCode".equals(name)) return System.identityHashCode(proxy);
-            if ("equals".equals(name)) return args != null && args.length > 0 && proxy == args[0];
-            Logs.d(TAG, "neg proxy call " + name + " (" + (args == null ? 0 : args.length) + ")");
-
-            try {
-                switch (name) {
-                    case "next":
-                        act(Transport.CMD_NEXT);
-                        return null;
-                    case "pause":
-                        act(Transport.CMD_PAUSE);
-                        return null;
-                    case "d":   // 上一首（playPre 走 compose.b(f, sid, 1) → d()）
-                        act(Transport.CMD_PREV);
-                        return null;
-                    case "g":   // playOrNot：负一屏的播放/暂停切换
-                        act(Transport.CMD_TOGGLE);
-                        return null;
-                    case "b":   // favorOrNot：爱心/收藏
-                        act(Transport.CMD_FAVOR);
-                        return null;
-                    case "e":   // reqCurrentPlayTime：每 ~950ms 的进度刷新，不是“播放”！
-                        // 回 INFO 会 dispatch PlayStateChanged → 负一屏再调 e() → 循环；
-                        // 所以这里限频，只做进度刷新用。
-                        long now = SystemClock.elapsedRealtime();
-                        if (now - lastE > 1200) {
-                            lastE = now;
-                            pushPlayInfo(args);
-                        }
-                        return null;
-                    case "h":   // reqPlayInfo：负一屏要当前播放信息 → 用 MediaController 通用数据回喂
-                        pushPlayInfo(args);
-                        return null;
-                    default:
-                        break;
-                }
-            } catch (Throwable t) {
-                Logs.d(TAG, "neg proxy " + name + " failed: " + t);
+        @Override public Object invoke(Object proxy, Method method, Object[] args) {
+            if (method.getDeclaringClass() == Object.class) {
+                if (method.getName().equals("toString")) return "FKMediaNegController";
+                if (method.getName().equals("hashCode")) return System.identityHashCode(proxy);
+                if (method.getName().equals("equals")) return args != null && args.length > 0 && proxy == args[0];
             }
-            Class<?> rt = method.getReturnType();
-            if (rt == boolean.class) return Boolean.FALSE;
-            if (rt == int.class) return 0;
-            if (rt == long.class) return 0L;
+            Binding b = active;
+            try {
+                Object f = adapter.get();
+                if (f != null && b == null && !otherSelected && enabled())
+                    b = bind(f, f.getClass().getClassLoader());
+                if (f != null && b != null && b.adapter.get() == f && b.enabledNow()) {
+                    String name = method.getName();
+                    if ("next".equals(name) && method.getParameterCount() == 0)
+                        Transport.ctrl(b.context, Transport.CMD_NEXT, Transport.SRC_NEGSCREEN);
+                    else if ("pause".equals(name) && method.getParameterCount() == 0)
+                        Transport.ctrl(b.context, Transport.CMD_PAUSE, Transport.SRC_NEGSCREEN);
+                    else if ("d".equals(name) && method.getParameterCount() == 0)
+                        Transport.ctrl(b.context, Transport.CMD_PREV, Transport.SRC_NEGSCREEN);
+                    else if ("g".equals(name) && method.getParameterCount() == 1)
+                        Transport.ctrl(b.context, Transport.CMD_TOGGLE, Transport.SRC_NEGSCREEN);
+                    else if ("b".equals(name) && method.getParameterCount() == 1
+                            && args != null && args[0] instanceof String)
+                        Transport.ctrl(b.context, Transport.CMD_FAVOR, Transport.SRC_NEGSCREEN);
+                    else if ("h".equals(name) && method.getParameterCount() == 1) b.request(FULL);
+                    else if ("e".equals(name) && method.getParameterCount() == 0) b.request(TIME);
+                    else if ("release".equals(name) && method.getParameterCount() == 0) b.release();
+                    // l(String) is lyrics; f/i/k register callbacks; a/j/c are page or playlist
+                    // actions this proxy cannot faithfully implement and therefore must not guess.
+                }
+            } catch (Throwable t) { Logs.d(TAG, "neg proxy failed: " + t); }
+            if (!method.getReturnType().isPrimitive()) return null;
+            if (method.getReturnType() == boolean.class) return false;
+            if (method.getReturnType() == int.class) return 0;
+            if (method.getReturnType() == long.class) return 0L;
+            if (method.getReturnType() == float.class) return 0f;
+            if (method.getReturnType() == double.class) return 0d;
+            if (method.getReturnType() == byte.class) return (byte) 0;
+            if (method.getReturnType() == short.class) return (short) 0;
+            if (method.getReturnType() == char.class) return (char) 0;
             return null;
         }
-
-        private void act(String cmd) {
-            if (ctx == null) return;
-            Transport.ctrl(ctx, cmd);
-            Logs.i(TAG, "neg screen(proxy) -> " + cmd);
-        }
-
-        /** 负一屏请求当前播放信息：经 system_server 的 MediaController 读 metadata/state（跨进程，见 SystemHook.sendPlayInfo） */
-        private void pushPlayInfo(Object[] args) {
-            try {
-                if (ctx == null) return;
-                Transport.reqInfo(ctx, SID);
-                Logs.d(TAG, "neg reqPlayInfo -> REQ_INFO sent");
-            } catch (Throwable t) {
-                Logs.d(TAG, "neg reqPlayInfo failed: " + t);
-            }
-        }
-
-        private int playState(android.media.session.MediaController mc) {
-            try {
-                android.media.session.PlaybackState ps = mc.getPlaybackState();
-                int s = ps == null ? 0 : ps.getState();
-                if (s == android.media.session.PlaybackState.STATE_PLAYING) return 1;   // MusicPlayState.STATE_PLAYING
-                if (s == android.media.session.PlaybackState.STATE_PAUSED
-                        || s == android.media.session.PlaybackState.STATE_STOPPED
-                        || s == android.media.session.PlaybackState.STATE_BUFFERING
-                        || s == android.media.session.PlaybackState.STATE_CONNECTING) return 2; // STATE_PAUSING
-                return 0;  // STATE_IDLE
-            } catch (Throwable t) {
-                return 0;
-            }
-        }
-
-        /** 构造 MusicEvent 子类。 */
-        private Object newEvent(String simpleName, Class<?>[] types, Object[] args) throws Exception {
-            Class<?> c = Class.forName(
-                    "com.oplus.assistantscreen.card.supermusic.plugin.service.api.MusicEvent$" + simpleName,
-                    false, cl);
-            return c.getConstructor(types).newInstance(args);
-        }
-
-        /** 把 MusicEvent 分发给 compose.f 里 sid=99 的 observer（f.d 的 ConcurrentHashMap<sid, Vector<Function2>>）。 */
-        @SuppressWarnings("unchecked")
-        private void dispatch(int sid, Object event) {
-            try {
-                if (f == null) return;
-                Field fd = f.getClass().getDeclaredField("d");
-                fd.setAccessible(true);
-                Object map = fd.get(f);
-                if (!(map instanceof java.util.Map)) return;
-                Object vec = ((java.util.Map<?, ?>) map).get(sid);
-                if (vec == null) {
-                    // 也可能注册的是别的 map（c）
-                    for (Field ff : f.getClass().getDeclaredFields()) {
-                        if (ff.getType() == java.util.concurrent.ConcurrentHashMap.class
-                                && !ff.equals(fd)) {
-                            ff.setAccessible(true);
-                            Object m2 = ff.get(f);
-                            if (m2 instanceof java.util.Map) {
-                                Object v2 = ((java.util.Map<?, ?>) m2).get(sid);
-                                if (v2 != null) { vec = v2; break; }
-                            }
-                        }
-                    }
-                }
-                if (!(vec instanceof Iterable)) return;
-                for (Object o : (Iterable<?>) vec) {
-                    if (o instanceof kotlin.jvm.functions.Function2) {
-                        ((kotlin.jvm.functions.Function2<Object, Object, Object>) o).invoke(sid, event);
-                    }
-                }
-                Logs.d(TAG, "neg dispatch ok " + event.getClass().getSimpleName());
-            } catch (Throwable t) {
-                Logs.d(TAG, "neg dispatch failed: " + t);
-            }
-        }
     }
 
-    // ---------- 工具 ----------
-
-    /** f 实例里持有的 Context（字段名混淆过，这里按类型找一次并缓存）。 */
-    private static Class<?> sCtxHolderClass;
-    private static Field sCtxField;
-
     private static Context contextOf(Object f) {
-        if (f == null) return null;
+        Context app = appContext();
+        if (app != null || f == null) return app;
         try {
-            if (sCtxHolderClass != f.getClass()) {
-                Field found = null;
-                for (Field fl : f.getClass().getDeclaredFields()) {
-                    if (Context.class.isAssignableFrom(fl.getType())) {
-                        fl.setAccessible(true);
-                        found = fl;
-                        break;
-                    }
-                }
-                sCtxField = found;
-                sCtxHolderClass = f.getClass();
-            }
-            if (sCtxField != null) {
-                Object v = sCtxField.get(f);
-                if (v instanceof Context) return (Context) v;
+            for (Field field : f.getClass().getDeclaredFields()) {
+                if (!Context.class.isAssignableFrom(field.getType())) continue;
+                field.setAccessible(true);
+                Object value = field.get(f);
+                if (value instanceof Context) return (Context) value;
             }
         } catch (Throwable ignored) { }
-        return appContext();
+        return null;
     }
 
     private static volatile Context sApp;
@@ -1359,30 +938,14 @@ final class NegScreenHook {
         return null;
     }
 
-    /** 负一屏开关（传 null 时用 appContext 再试一次）。 */
     private static boolean enabled(Context ctx) {
-        Context c = ctx != null ? ctx : appContext();
-        if (c != null) Logs.refresh(c);
-        return c == null || Config.negscreen(c);
+        Context c = ctx == null ? appContext() : ctx;
+        boolean on = c != null && Config.negscreen(c);
+        if (!on) {
+            synchronized (LOCK) { detachLocked(); otherSelected = false; nativeSource = false; }
+        }
+        return on;
     }
 
-    private static boolean enabled() {
-        return enabled(null);
-    }
-
-    /**
-     * 封面文件放到负一屏自己的「封面缓存」路径上，让原厂流程处理（含高斯模糊背景）：
-     *   y90.c$a.call(): name = md5(url)+".tmp" → gc0.a.b(name) = dir/<md5(name)>.<ext(name)>
-     *   缓存命中 → decodeFile → y90.c.b(ctx,bmp) 生成模糊背景 → 存 bg → 返回 Pair(coverUri, bgUri)
-     * 我们只负责把封面图放到它要读的位置；模糊由原厂自己做。
-     */
-    private static java.io.File coverFileFor(String coverUrl) {
-        Context ctx = sCtx;
-        if (ctx == null) return null;
-        java.io.File dir = new java.io.File(ctx.getFilesDir(), "image");
-        if (!dir.exists()) dir.mkdirs();
-        String name = md5(coverUrl == null ? "" : coverUrl) + ".tmp";   // v1.l(url) + ".tmp"
-        return new java.io.File(dir, md5(name) + ".tmp");               // d(name) + "." + c(name)
-
-    }
+    private static boolean enabled() { return enabled(null); }
 }

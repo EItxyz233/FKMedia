@@ -44,6 +44,17 @@ fun SettingsPage(onOpenAbout: () -> Unit) {
     var negscreen by remember { mutableStateOf(Config.getBool(ctx, Config.K_NEGSCREEN, true)) }
     var cardVisible by remember { mutableStateOf(Config.getBool(ctx, Config.K_CARD_VISIBLE, true)) }
     var debug by remember { mutableStateOf(Config.debug(ctx)) }
+    fun saved(key: String, wanted: Boolean, fallback: Boolean): Boolean {
+        if (Config.putBool(ctx, key, wanted) && Config.storedBool(ctx, key, fallback) == wanted) {
+            val sent = Config.sendToSystem(ctx, Config.encode(ctx))
+            if (sent) return wanted
+            // The local owner is already durably changed; don't present the old state as applied.
+            android.widget.Toast.makeText(ctx, "设置已保存，等待系统进程就绪", android.widget.Toast.LENGTH_SHORT).show()
+            return wanted
+        }
+        android.widget.Toast.makeText(ctx, "设置保存失败", android.widget.Toast.LENGTH_SHORT).show()
+        return fallback
+    }
     var showRestartDialog by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -75,7 +86,7 @@ fun SettingsPage(onOpenAbout: () -> Unit) {
                             android.os.Handler(android.os.Looper.getMainLooper()).post {
                                 when (res) {
                                     is ScopeRestart.Result.Ok ->
-                                        android.widget.Toast.makeText(ctx, "已重启作用域", android.widget.Toast.LENGTH_SHORT).show()
+                                        android.widget.Toast.makeText(ctx, "已发送停止请求，等待下次启动", android.widget.Toast.LENGTH_SHORT).show()
                                     is ScopeRestart.Result.NoSu ->
                                         android.widget.Toast.makeText(ctx, "无su权限", android.widget.Toast.LENGTH_SHORT).show()
                                     is ScopeRestart.Result.Failed ->
@@ -98,8 +109,7 @@ fun SettingsPage(onOpenAbout: () -> Unit) {
                             summary = "关闭后本模块所有功能停用",
                             checked = enabled,
                             onCheckedChange = {
-                                enabled = it
-                                Config.putBool(ctx, Config.K_ENABLE, it)
+                                enabled = saved(Config.K_ENABLE, it, enabled)
                             },
                         )
                     }
@@ -110,8 +120,7 @@ fun SettingsPage(onOpenAbout: () -> Unit) {
                             checked = enabled && ctrlCenter,
                             enabled = enabled,
                             onCheckedChange = {
-                                ctrlCenter = it
-                                Config.putBool(ctx, Config.K_CTRL_CENTER, it)
+                                ctrlCenter = saved(Config.K_CTRL_CENTER, it, ctrlCenter)
                             },
                         )
                     }
@@ -122,8 +131,7 @@ fun SettingsPage(onOpenAbout: () -> Unit) {
                             checked = enabled && xiaobu,
                             enabled = enabled,
                             onCheckedChange = {
-                                xiaobu = it
-                                Config.putBool(ctx, Config.K_XIAOBU, it)
+                                xiaobu = saved(Config.K_XIAOBU, it, xiaobu)
                             },
                         )
                     }
@@ -134,8 +142,7 @@ fun SettingsPage(onOpenAbout: () -> Unit) {
                             checked = enabled && negscreen,
                             enabled = enabled,
                             onCheckedChange = {
-                                negscreen = it
-                                Config.putBool(ctx, Config.K_NEGSCREEN, it)
+                                negscreen = saved(Config.K_NEGSCREEN, it, negscreen)
                             },
                         )
                     }
@@ -146,8 +153,7 @@ fun SettingsPage(onOpenAbout: () -> Unit) {
                             checked = enabled && cardVisible,
                             enabled = enabled,
                             onCheckedChange = {
-                                cardVisible = it
-                                Config.putBool(ctx, Config.K_CARD_VISIBLE, it)
+                                cardVisible = saved(Config.K_CARD_VISIBLE, it, cardVisible)
                             },
                         )
                     }
@@ -164,8 +170,7 @@ fun SettingsPage(onOpenAbout: () -> Unit) {
                             items = listOf("普通", "调试"),
                             selectedIndex = if (debug) 1 else 0,
                             onSelectedIndexChange = {
-                                debug = it == 1
-                                Config.putBool(ctx, Config.K_DEBUG, debug)
+                                debug = saved(Config.K_DEBUG, it == 1, debug)
                                 Logs.refresh(ctx)
                             },
                         )
