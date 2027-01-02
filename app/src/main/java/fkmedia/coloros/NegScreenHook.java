@@ -74,6 +74,16 @@ final class NegScreenHook {
     }
 
     private static final Object LOCK = new Object();
+    private static final java.util.concurrent.ConcurrentHashMap<String, Field> FIELD_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<String, Method> INVOKE_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<String, Constructor<?>> EVENT_CTOR_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static volatile Method sPkgMethod, sMusicListMethod;
+    private static volatile Class<?> sPkgClass, sMusicListClass;
+    private static volatile Constructor<?> sSongCtor;
+    private static volatile android.graphics.drawable.Drawable sAppIcon;
     private static volatile Binding active;
     private static volatile int generation;
     private static volatile boolean nativeSource, otherSelected;
@@ -378,8 +388,13 @@ final class NegScreenHook {
             for (Object o : observers) {
                 if (active != this) return;
                 try {
-                    Method inv = o.getClass().getMethod("invoke", Object.class, Object.class);
-                    inv.setAccessible(true);
+                    Class<?> oc = o.getClass();
+                    Method inv = INVOKE_CACHE.get(oc.getName());
+                    if (inv == null) {
+                        inv = oc.getMethod("invoke", Object.class, Object.class);
+                        inv.setAccessible(true);
+                        INVOKE_CACHE.put(oc.getName(), inv);
+                    }
                     inv.invoke(o, code, payload);
                 } catch (Throwable t) { Logs.d(TAG, "neg observer failed: " + t); }
             }
@@ -398,11 +413,15 @@ final class NegScreenHook {
     private static Object buildSong(ClassLoader cl, String track, String title, String artist, long dur, long pos,
                                     String cover) {
         try {
-            java.lang.reflect.Constructor<?> ctor = Class.forName(
-                    "com.oplus.assistantscreen.card.supermusic.plugin.service.api.Song",
-                    false, cl).getConstructor(
-                    String.class, int.class, String.class, String.class, String.class,
-                    int.class, long.class, long.class, java.util.List.class);
+            java.lang.reflect.Constructor<?> ctor = sSongCtor;
+            if (ctor == null) {
+                ctor = Class.forName(
+                        "com.oplus.assistantscreen.card.supermusic.plugin.service.api.Song",
+                        false, cl).getConstructor(
+                        String.class, int.class, String.class, String.class, String.class,
+                        int.class, long.class, long.class, java.util.List.class);
+                sSongCtor = ctor;
+            }
             String t = title == null ? "" : title;
             String a = artist == null ? "" : artist;
             return ctor.newInstance(track, 0, t, a,
@@ -416,10 +435,15 @@ final class NegScreenHook {
 
     private static Object newEvent(ClassLoader cl, String simpleName, Class<?>[] types, Object[] args)
             throws Exception {
-        Class<?> c = Class.forName(
-                "com.oplus.assistantscreen.card.supermusic.plugin.service.api.MusicEvent$" + simpleName,
-                false, cl);
-        return c.getConstructor(types).newInstance(args);
+        Constructor<?> ctor = EVENT_CTOR_CACHE.get(simpleName);
+        if (ctor == null) {
+            Class<?> c = Class.forName(
+                    "com.oplus.assistantscreen.card.supermusic.plugin.service.api.MusicEvent$" + simpleName,
+                    false, cl);
+            ctor = c.getConstructor(types);
+            EVENT_CTOR_CACHE.put(simpleName, ctor);
+        }
+        return ctor.newInstance(args);
     }
 
     private static int sourceId(Object source) {
@@ -650,19 +674,31 @@ final class NegScreenHook {
 
     private static Object fieldByName(Object obj, String name) {
         try {
-            for (Field f : obj.getClass().getDeclaredFields()) {
-                if (name.equals(f.getName())) {
-                    f.setAccessible(true);
-                    return f.get(obj);
+            Class<?> cls = obj.getClass();
+            String key = cls.getName() + "#" + name;
+            Field f = FIELD_CACHE.get(key);
+            if (f == null) {
+                for (Field x : cls.getDeclaredFields()) {
+                    if (name.equals(x.getName())) { f = x; break; }
                 }
+                if (f == null) return null;
+                f.setAccessible(true);
+                FIELD_CACHE.put(key, f);
             }
-        } catch (Throwable ignored) { }
-        return null;
+            return f.get(obj);
+        } catch (Throwable ignored) { return null; }
     }
 
     private static String pkgOf(Object src) {
         try {
-            Object v = src.getClass().getMethod("getAppPackage").invoke(src);
+            Class<?> cls = src.getClass();
+            Method m = sPkgMethod;
+            if (m == null || sPkgClass != cls) {
+                m = cls.getMethod("getAppPackage");
+                m.setAccessible(true);
+                sPkgMethod = m; sPkgClass = cls;
+            }
+            Object v = m.invoke(src);
             return v instanceof String ? (String) v : null;
         } catch (Throwable t) {
             return null;
@@ -752,7 +788,14 @@ final class NegScreenHook {
                 }
             }
             if (data == null) return false;
-            Object list = data.getClass().getMethod("getMusicSourceList").invoke(data);
+            Class<?> dc = data.getClass();
+            Method gl = sMusicListMethod;
+            if (gl == null || sMusicListClass != dc) {
+                gl = dc.getMethod("getMusicSourceList");
+                gl.setAccessible(true);
+                sMusicListMethod = gl; sMusicListClass = dc;
+            }
+            Object list = gl.invoke(data);
             if (!(list instanceof List)) return false;
             List<?> l = (List<?>) list;
             if (pos < 0 || pos >= l.size()) return false;
@@ -788,17 +831,21 @@ final class NegScreenHook {
 
     /** FKMedia 的应用图标（通过 PackageManager；拿不到返回 null）。 */
     private static android.graphics.drawable.Drawable appIcon(android.content.Context ctx) {
+        android.graphics.drawable.Drawable d = sAppIcon;
+        if (d != null) return d;
         try {
-            return ctx.getPackageManager().getApplicationIcon("FKMedia.coloros");
+            d = ctx.getPackageManager().getApplicationIcon("FKMedia.coloros");
         } catch (Throwable t) {
             try {
                 android.content.Context c2 = ctx.createPackageContext("FKMedia.coloros",
                         android.content.Context.CONTEXT_IGNORE_SECURITY);
-                return c2.getPackageManager().getApplicationIcon(c2.getApplicationInfo());
+                d = c2.getPackageManager().getApplicationIcon(c2.getApplicationInfo());
             } catch (Throwable t2) {
-                return null;
+                d = null;
             }
         }
+        if (d != null) sAppIcon = d;
+        return d;
     }
 
     private static Object controller(ClassLoader cl, Object f) throws Exception {

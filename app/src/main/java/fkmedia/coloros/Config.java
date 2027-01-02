@@ -40,12 +40,49 @@ public final class Config {
         hostContext = host;
         testRemote = null;
         hookProcess = true;
+        cache = null;
+        registerObserver(host);
     }
 
     static void detach() {
         hookProcess = false;
         testRemote = null;
         hostContext = null;
+        cache = null;
+        unregisterObserver();
+    }
+
+    /** Snapshot cache: hot paths (onBindViewHolder / system_server hooks) must not
+     *  hit SettingsProvider every call. Invalidated by the resolver observer;
+     *  the TTL is only a safety net if the observer was not registered. */
+    private static final long CACHE_TTL_MS = 5000;
+    private static volatile Bundle cache;
+    private static volatile long cacheAt;
+    private static volatile android.database.ContentObserver observer;
+    private static volatile Context observerContext;
+
+    private static void registerObserver(Context host) {
+        if (host == null || observer != null) return;
+        try {
+            final Context app = host.getApplicationContext() != null ? host.getApplicationContext() : host;
+            android.database.ContentObserver o = new android.database.ContentObserver(
+                    new android.os.Handler(android.os.Looper.getMainLooper())) {
+                @Override public void onChange(boolean selfChange) { cache = null; }
+            };
+            app.getContentResolver().registerContentObserver(
+                    android.provider.Settings.Secure.getUriFor(SECURE_CONFIG), false, o);
+            observerContext = app;
+            observer = o;
+        } catch (Throwable t) { /* TTL still bounds staleness */ }
+    }
+
+    private static void unregisterObserver() {
+        android.database.ContentObserver o = observer;
+        Context c = observerContext;
+        observer = null;
+        observerContext = null;
+        if (o == null || c == null) return;
+        try { c.getContentResolver().unregisterContentObserver(o); } catch (Throwable ignored) { }
     }
 
     /** Isolated unit tests only. No production remote preference authority is used. */
@@ -82,10 +119,14 @@ public final class Config {
         }
         Context c = ctx != null ? ctx : hostContext;
         if (c == null) return null;
+        long now = android.os.SystemClock.elapsedRealtime();
+        Bundle hit = cache;
+        if (hit != null && now - cacheAt < CACHE_TTL_MS) return hit;
         try {
             String raw = android.provider.Settings.Secure.getString(c.getContentResolver(), SECURE_CONFIG);
-            if (raw == null) return new Bundle(); // no saved config yet: documented defaults
-            return parse(raw);
+            Bundle parsed = raw == null ? new Bundle() : parse(raw); // null raw: documented defaults
+            if (parsed != null) { cache = parsed; cacheAt = now; }
+            return parsed;
         } catch (Throwable t) { return null; }
     }
 

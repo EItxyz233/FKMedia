@@ -50,6 +50,9 @@ final class SystemHook {
     private static String snapTitle, snapArtist, snapTrack, snapCover;
     private static long snapDuration;
     private static String artKey, artErrorKey;
+    private static volatile Field sControllerMapField, sHistoryMapField;
+    private static volatile java.lang.reflect.Constructor<?> sInfoCtor;
+    private static volatile Method sGetPkgMethod;
     private static byte[] artBytes;
     private static long artSeq;
     private static final ThreadPoolExecutor ART =
@@ -164,19 +167,33 @@ final class SystemHook {
                         for (Object item : (List<Object>) original) {
                             if (item == null) continue;
                             try {
-                                Object p = item.getClass().getMethod("getPackageName").invoke(item);
+                                Method gp = sGetPkgMethod;
+                                if (gp == null || gp.getDeclaringClass() != item.getClass()) {
+                                    gp = item.getClass().getMethod("getPackageName");
+                                    sGetPkgMethod = gp;
+                                }
+                                Object p = gp.invoke(item);
                                 if (Transport.PKG.equals(p)) { exists = true; break; }
                             } catch (Throwable ignored) {}
                         }
                         if (!exists) {
-                            Class<?> info = Class.forName("com.oplus.media.OplusMediaPlayerInfo");
-                            java.lang.reflect.Constructor<?> ctor = info.getConstructor(
-                                    String.class, int.class, String.class, String.class, int.class,
-                                    android.media.session.MediaSession.Token.class);
+                            java.lang.reflect.Constructor<?> ctor = sInfoCtor;
+                            if (ctor == null) {
+                                Class<?> info = Class.forName("com.oplus.media.OplusMediaPlayerInfo");
+                                ctor = info.getConstructor(
+                                        String.class, int.class, String.class, String.class, int.class,
+                                        android.media.session.MediaSession.Token.class);
+                                ctor.setAccessible(true);
+                                sInfoCtor = ctor;
+                            }
                             Object added = ctor.newInstance("0", 0, id, Transport.PKG, 1, null);
                             ((List<Object>) original).add(0, added);
-                            Field map = self.getClass().getDeclaredField("mPlayerIdToHistoryPkgMap");
-                            map.setAccessible(true);
+                            Field map = sHistoryMapField;
+                            if (map == null || map.getDeclaringClass() != self.getClass()) {
+                                map = self.getClass().getDeclaredField("mPlayerIdToHistoryPkgMap");
+                                map.setAccessible(true);
+                                sHistoryMapField = map;
+                            }
                             Object m = map.get(self);
                             if (m instanceof Map) ((Map<Object,Object>) m).put(id, Transport.PKG);
                         }
@@ -282,8 +299,12 @@ final class SystemHook {
         Context ctx = systemContext();
         if (ctx == null) return null;
         try {
-            Field f = s.getClass().getDeclaredField("mPlayerIdToControllerMap");
-            f.setAccessible(true);
+            Field f = sControllerMapField;
+            if (f == null || f.getDeclaringClass() != s.getClass()) {
+                f = s.getClass().getDeclaredField("mPlayerIdToControllerMap");
+                f.setAccessible(true);
+                sControllerMapField = f;
+            }
             Object value = f.get(s);
             if (value instanceof Map) {
                 for (Object entry : ((Map<?, ?>) value).values()) {
@@ -687,12 +708,23 @@ final class SystemHook {
         return null;
     }
 
+    private static volatile Context sSysCtx;
+    private static volatile Method sCurrentActivityThread, sGetSystemContext;
+
     private static Context systemContext() {
+        Context c = sSysCtx;
+        if (c != null) return c;
         try {
-            Class<?> at = Class.forName("android.app.ActivityThread");
-            Object th = at.getMethod("currentActivityThread").invoke(null);
+            if (sCurrentActivityThread == null) {
+                Class<?> at = Class.forName("android.app.ActivityThread");
+                sCurrentActivityThread = at.getMethod("currentActivityThread");
+                sGetSystemContext = at.getMethod("getSystemContext");
+            }
+            Object th = sCurrentActivityThread.invoke(null);
             if (th == null) return null;
-            return (Context) at.getMethod("getSystemContext").invoke(th);
+            c = (Context) sGetSystemContext.invoke(th);
+            if (c != null) sSysCtx = c;
+            return c;
         } catch (Throwable t) { return null; }
     }
 }
