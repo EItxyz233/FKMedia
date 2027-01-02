@@ -139,10 +139,6 @@ public final class XposedEntry extends XposedModule {
         return null;
     }
 
-    static boolean enabled(Context ctx) {
-        return Config.enabled(ctx);
-    }
-
     // ---------- 播放器侧 ----------
 
     private void hookService(ClassLoader cl) throws Throwable {

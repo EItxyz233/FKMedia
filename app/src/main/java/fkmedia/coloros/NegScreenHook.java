@@ -110,6 +110,7 @@ final class NegScreenHook {
         if (old == null) return;
         try { old.context.unregisterReceiver(old); } catch (Throwable ignored) { }
         old.replay.removeCallbacksAndMessages(null);
+        old.detachDirect();
         old.covers.close();
     }
 
@@ -135,6 +136,7 @@ final class NegScreenHook {
             detachLocked();
             active = fresh;
         }
+        fresh.ensureDirect();
         fresh.request(FULL);
         return fresh;
     }
@@ -163,6 +165,32 @@ final class NegScreenHook {
             if (previous != null && cover != null && cover.equals(previous.cover)) url = previous.url;
         }
 
+        /** Direct path: build the same frame as SystemHook.buildInfo would. */
+        Frame(android.media.MediaMetadata m, android.media.session.PlaybackState ps, Frame previous) {
+            String rt = m.getString(android.media.MediaMetadata.METADATA_KEY_TITLE);
+            String ra = m.getString(android.media.MediaMetadata.METADATA_KEY_ARTIST);
+            title = rt == null || rt.length() <= 512 ? rt : rt.substring(0, 512);
+            artist = ra == null || ra.length() <= 512 ? ra : ra.substring(0, 512);
+            duration = Math.max(0, m.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION));
+            position = Math.max(0, ps.getPosition());
+            live = true;
+            state = mapPlayState(ps.getState());
+            String id = m.getString(android.media.MediaMetadata.METADATA_KEY_MEDIA_ID);
+            if (id == null || id.isEmpty()) id = rt + "\n" + ra + "\n" + duration;
+            track = id.length() <= 1024 ? id : id.substring(0, 1024);
+            String raw = "fkmedia://cover/" + title + "/" + artist;
+            cover = raw.length() > 16 && raw.length() <= 4096 ? raw : null;
+            if (previous != null && cover != null && cover.equals(previous.cover)) url = previous.url;
+        }
+
+        /** Cheap tick: only position/state from PlaybackState (no metadata/bitmap read). */
+        Frame(Frame prev, android.media.session.PlaybackState ps) {
+            title = prev.title; artist = prev.artist; track = prev.track; cover = prev.cover;
+            duration = prev.duration; live = prev.live; url = prev.url;
+            position = Math.max(0, ps.getPosition());
+            state = mapPlayState(ps.getState());
+        }
+
         boolean sameSong(Frame other) {
             return other != null && track.equals(other.track) && duration == other.duration
                     && Objects.equals(title, other.title) && Objects.equals(artist, other.artist)
@@ -189,6 +217,10 @@ final class NegScreenHook {
         boolean loading;
         Frame last;
         Constructor<?> timeCtor, pairCtor;
+        volatile android.media.session.MediaController direct;
+        volatile android.media.session.MediaController.Callback directCb;
+        long lastDirectTry;
+        boolean directLogged;
 
         Binding(Context ctx, Object f, ClassLoader cl) throws Exception {
             this.cl = cl;
@@ -251,6 +283,13 @@ final class NegScreenHook {
 
         boolean request(int kind) {
             if (dispatching || !enabledNow()) return false;
+            if (direct != null && !directAlive()) detachDirect();
+            if (direct == null) ensureDirect();
+            if (direct != null) {
+                // 直连模式：本地读 MediaController，不再经 system_server 广播往返。
+                if (kind == TIME) onDirectTick(); else onDirectEvent();
+                return true;
+            }
             int tag;
             synchronized (this) {
                 long now = SystemClock.elapsedRealtime();
@@ -280,6 +319,7 @@ final class NegScreenHook {
         @Override public void onReceive(Context c, Intent i) {
             try {
                 if (i == null || !Transport.ACTION_INFO.equals(i.getAction())) return;
+                if (direct != null) return; // 直连已接管
                 // ColorOS 的 app 进程 receiver 读不到发送方（getSentFromUid()=-1），
                 // 只有拿得到 uid 且不是 system 才拒收；拿不到就按旧版放行。
                 int uid = -1;
@@ -293,31 +333,137 @@ final class NegScreenHook {
                 long seq = i.getLongExtra(Transport.EXTRA_SEQ, 0);
                 if (kind == -2 || (seq > 0 && seq < sequence)) return;
                 if (seq > 0) sequence = seq;
-                Frame frame = new Frame(i, last);
-                boolean newKey = last == null || !frame.track.equals(last.track)
-                        || !Objects.equals(frame.cover, last.cover);
-                if (newKey) {
-                    coverVersion++;
-                    loading = false;
-                    if (last == null || !frame.track.equals(last.track)) {
-                        artAttempts = 0;
-                        lastArt = 0;
-                    }
-                }
-                byte[] bytes = i.getByteArrayExtra(Transport.EXTRA_ART);
-                if (frame.cover != null && frame.url == null && (newKey || CoverCache.valid(bytes))) {
-                    loading = true;
-                    final int version = ++coverVersion;
-                    covers.load(frame.cover, CoverCache.valid(bytes) ? bytes : null,
-                            url -> coverReady(version, url));
-                }
-                boolean initial = last == null || kind == FULL || frame.live != last.live;
-                boolean song = initial || !frame.sameSong(last);
-                boolean state = initial || frame.state != last.state;
-                last = frame;
-                dispatch(frame, song, state, true);
-                if (kind != ART) requestMissingArt();
+                applyFrame(new Frame(i, last), kind, i.getByteArrayExtra(Transport.EXTRA_ART), null);
+                if (direct == null) ensureDirect();
             } catch (Throwable t) { Logs.w(TAG, "neg info failed: " + t); }
+        }
+
+        private static final int DIRECT = -3;
+
+        private void applyFrame(Frame frame, int kind, byte[] jpeg, android.graphics.Bitmap bmp) throws Exception {
+            boolean newKey = last == null || !frame.track.equals(last.track)
+                    || !Objects.equals(frame.cover, last.cover);
+            if (newKey) {
+                coverVersion++;
+                loading = false;
+                if (last == null || !frame.track.equals(last.track)) {
+                    artAttempts = 0;
+                    lastArt = 0;
+                }
+            }
+            boolean hasJpeg = CoverCache.valid(jpeg);
+            if (frame.cover != null && frame.url == null && (newKey || hasJpeg || bmp != null)) {
+                loading = true;
+                final int version = ++coverVersion;
+                if (bmp != null) covers.loadBitmap(frame.cover, bmp, url -> coverReady(version, url));
+                else covers.load(frame.cover, hasJpeg ? jpeg : null, url -> coverReady(version, url));
+            }
+            boolean initial = last == null || kind == FULL || frame.live != last.live;
+            boolean song = initial || !frame.sameSong(last);
+            boolean state = initial || frame.state != last.state;
+            last = frame;
+            dispatch(frame, song, state, true);
+            if (kind != ART && kind != DIRECT) requestMissingArt();
+        }
+
+        void detachDirect() {
+            android.media.session.MediaController mc = direct;
+            android.media.session.MediaController.Callback cb = directCb;
+            direct = null;
+            directCb = null;
+            if (mc != null && cb != null) {
+                try { mc.unregisterCallback(cb); } catch (Throwable ignored) { }
+            }
+        }
+
+        /** 负一屏进程内直接拿 MeiloX 的 MediaController（不再靠 system_server 广播中转）。 */
+        boolean ensureDirect() {
+            if (direct != null) return true;
+            long now = SystemClock.elapsedRealtime();
+            if (lastDirectTry != 0 && now - lastDirectTry < 800) return false;
+            lastDirectTry = now;
+            if (!enabledNow()) return false;
+            try {
+                Object msm = context.getSystemService(Context.MEDIA_SESSION_SERVICE);
+                if (msm == null) return false;
+                Class<?> svc = Class.forName(CLS_LISTENER_SVC, false, cl);
+                android.content.ComponentName cn = new android.content.ComponentName(context, svc);
+                Object list = msm.getClass().getMethod("getActiveSessions",
+                        android.content.ComponentName.class).invoke(msm, cn);
+                if (!(list instanceof List)) return false;
+                android.media.session.MediaController found = null;
+                for (Object o : (List<?>) list) {
+                    if (!(o instanceof android.media.session.MediaController)) continue;
+                    android.media.session.MediaController mc = (android.media.session.MediaController) o;
+                    if (Transport.PKG.equals(mc.getPackageName())) { found = mc; break; }
+                }
+                if (found == null) return false;
+                final android.media.session.MediaController mc = found;
+                android.media.session.MediaController.Callback cb = new android.media.session.MediaController.Callback() {
+                    @Override public void onPlaybackStateChanged(android.media.session.PlaybackState st) { onDirectEvent(); }
+                    @Override public void onMetadataChanged(android.media.MediaMetadata md) { onDirectEvent(); }
+                    @Override public void onSessionDestroyed() { if (direct == mc) detachDirect(); }
+                };
+                mc.registerCallback(cb, new android.os.Handler(android.os.Looper.getMainLooper()));
+                boolean ok;
+                synchronized (LOCK) {
+                    ok = active == this && enabled(context);
+                    if (ok) { direct = mc; directCb = cb; }
+                }
+                if (!ok) { try { mc.unregisterCallback(cb); } catch (Throwable ignored) { } return false; }
+                if (!directLogged) { directLogged = true; Logs.i(TAG, "neg direct attached"); }
+                onDirectEvent();
+                return true;
+            } catch (Throwable t) { Logs.w(TAG, "neg direct unavailable: " + t); return false; }
+        }
+
+        private void onDirectEvent() {
+            try {
+                android.media.session.MediaController mc = direct;
+                if (mc == null || !enabledNow()) return;
+                android.media.MediaMetadata m = mc.getMetadata();
+                android.media.session.PlaybackState ps = mc.getPlaybackState();
+                if (m == null || ps == null) return;
+                android.graphics.Bitmap bmp = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_ART);
+                if (bmp == null) bmp = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_ALBUM_ART);
+                if (bmp == null) bmp = m.getBitmap(android.media.MediaMetadata.METADATA_KEY_DISPLAY_ICON);
+                applyFrame(new Frame(m, ps, last), DIRECT, null, bmp);
+            } catch (Throwable t) { Logs.w(TAG, "neg direct event failed: " + t); }
+        }
+
+        private void onDirectTick() {
+            try {
+                android.media.session.MediaController mc = direct;
+                if (mc == null || !enabledNow()) return;
+                Frame prev = last;
+                android.media.session.PlaybackState ps = mc.getPlaybackState();
+                if (ps == null) {
+                    // 会话已死（比如 MeiloX 刚被冷启后旧 controller 失效）：摘掉，等下次重连。
+                    detachDirect();
+                    return;
+                }
+                if (prev == null) { onDirectEvent(); return; }
+                Frame f = new Frame(prev, ps);
+                boolean st = f.state != prev.state;
+                last = f;
+                dispatch(f, false, st, true);
+            } catch (Throwable t) { Logs.w(TAG, "neg direct tick failed: " + t); }
+        }
+
+        boolean directAlive() {
+            android.media.session.MediaController mc = direct;
+            if (mc == null) return false;
+            try { return mc.getSessionToken() != null; } catch (Throwable t) { return false; }
+        }
+
+        /** 发过"可能唤醒播放器"的指令后，旧 controller 已死：尽快重连到新会话。 */
+        void reconnect() {
+            try {
+                if (!enabledNow()) return;
+                detachDirect();
+                lastDirectTry = 0;
+                if (ensureDirect()) onDirectEvent();
+            } catch (Throwable t) { Logs.w(TAG, "neg direct reconnect failed: " + t); }
         }
 
         void release() {
@@ -454,11 +600,6 @@ final class NegScreenHook {
             EVENT_CTOR_CACHE.put(simpleName, ctor);
         }
         return ctor.newInstance(args);
-    }
-
-    private static int sourceId(Object source) {
-        try { return ((Number) source.getClass().getMethod("getId").invoke(source)).intValue(); }
-        catch (Throwable ignored) { return -1; }
     }
 
     private static boolean isSelf(Object src) {
@@ -931,14 +1072,20 @@ final class NegScreenHook {
                     b = bind(f, f.getClass().getClassLoader());
                 if (f != null && b != null && b.adapter.get() == f && b.enabledNow()) {
                     String name = method.getName();
-                    if ("next".equals(name) && method.getParameterCount() == 0)
+                    if ("next".equals(name) && method.getParameterCount() == 0) {
                         Transport.ctrl(b.context, Transport.CMD_NEXT, Transport.SRC_NEGSCREEN);
-                    else if ("pause".equals(name) && method.getParameterCount() == 0)
+                        b.replay.postDelayed(b::reconnect, 1200);
+                    } else if ("pause".equals(name) && method.getParameterCount() == 0)
                         Transport.ctrl(b.context, Transport.CMD_PAUSE, Transport.SRC_NEGSCREEN);
                     else if ("d".equals(name) && method.getParameterCount() == 0)
                         Transport.ctrl(b.context, Transport.CMD_PREV, Transport.SRC_NEGSCREEN);
-                    else if ("g".equals(name) && method.getParameterCount() == 1)
+                    else if ("g".equals(name) && method.getParameterCount() == 1) {
                         Transport.ctrl(b.context, Transport.CMD_TOGGLE, Transport.SRC_NEGSCREEN);
+                        // 负一屏的播放键在无会话时会冷启 MeiloX：立刻在 600ms/1500ms 后重连新会话拿数据。
+                        b.replay.postDelayed(b::reconnect, 600);
+                        b.replay.postDelayed(b::reconnect, 1500);
+                        b.replay.postDelayed(b::reconnect, 2600);
+                    }
                     else if ("b".equals(name) && method.getParameterCount() == 1
                             && args != null && args[0] instanceof String)
                         Transport.ctrl(b.context, Transport.CMD_FAVOR, Transport.SRC_NEGSCREEN);

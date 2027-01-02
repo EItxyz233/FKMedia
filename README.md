@@ -64,7 +64,7 @@ ColorOS 媒体控制增强的 LSPosed 模块：让小布助手与控制中心能
 
 ## 配置项（SharedPreferences `fkmedia_prefs`）
 
-设置页写入模块的 SharedPreferences，hook 进程用 `XposedInterface.getRemotePreferences("fkmedia_prefs")` 读。
+设置页写入模块自己的 SharedPreferences（唯一数据源），保存后通过 `fkmedia.coloros.CONFIG` 广播交给 system_server，同步到 `Settings.Secure` 的 `fkmedia_config_v2`；各作用域进程从那里读取（进程内缓存，配置变更即失效）。
 
 | 键 | 说明 | 默认 |
 | --- | --- | --- |

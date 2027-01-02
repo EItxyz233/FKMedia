@@ -63,7 +63,29 @@ final class CoverCache {
 
     void load(String cover, byte[] jpeg, Consumer<String> ready) {
         if (closed) return;
+        try { io.execute(() -> loadNow(cover, jpeg, ready)); } catch (java.util.concurrent.RejectedExecutionException closing) {
+            // A binding may close between the volatile check and task submission.
+        }
+    }
+
+    /** Direct path: encode the bitmap on the io thread, then serve it like any JPEG. */
+    void loadBitmap(String cover, android.graphics.Bitmap bm, Consumer<String> ready) {
+        if (closed) return;
         try { io.execute(() -> {
+            byte[] jpeg = null;
+            try {
+                if (bm != null) {
+                    java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                    if (bm.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, bo) && bo.size() >= 4) {
+                        jpeg = bo.toByteArray();
+                    }
+                }
+            } catch (Throwable t) { jpeg = null; }
+            loadNow(cover, jpeg, ready);
+        }); } catch (java.util.concurrent.RejectedExecutionException closing) { }
+    }
+
+    private void loadNow(String cover, byte[] jpeg, Consumer<String> ready) {
             String url = null;
             try {
                 String key = md5(cover);
@@ -103,9 +125,6 @@ final class CoverCache {
             synchronized (this) {
                 if (!closed) callbacks.post(() -> { if (!closed) ready.accept(result); });
             }
-        }); } catch (java.util.concurrent.RejectedExecutionException closing) {
-            // A binding may close between the volatile check and task submission.
-        }
     }
 
     private static String md5(String text) throws Exception {
@@ -134,20 +153,27 @@ final class CoverCache {
     }
 
     // Only index our writes; never enumerate or trim the host's shared image directory.
+    // Index is read from disk once per process, then kept in memory (guarded by DISK_LOCK).
+    private static LinkedHashSet<String> indexKeys;
+
     private void remember(String key) throws Exception {
         File index = new File(context.getFilesDir(), "fkmedia-art-v1.idx");
-        LinkedHashSet<String> keys = new LinkedHashSet<>();
-        long length = index.length();
-        if (length > 0 && length <= DISK * 32 && length % 32 == 0) {
-            try (DataInputStream in = new DataInputStream(new FileInputStream(index))) {
-                byte[] buf = new byte[32];
-                for (int i = 0; i < length; i += 32) {
-                    in.readFully(buf);
-                    String id = new String(buf, StandardCharsets.US_ASCII);
-                    if (id.matches("[a-f0-9]{32}")) keys.add(id);
+        if (indexKeys == null) {
+            LinkedHashSet<String> loaded = new LinkedHashSet<>();
+            long length = index.length();
+            if (length > 0 && length <= DISK * 32 && length % 32 == 0) {
+                try (DataInputStream in = new DataInputStream(new FileInputStream(index))) {
+                    byte[] buf = new byte[32];
+                    for (int i = 0; i < length; i += 32) {
+                        in.readFully(buf);
+                        String id = new String(buf, StandardCharsets.US_ASCII);
+                        if (id.matches("[a-f0-9]{32}")) loaded.add(id);
+                    }
                 }
             }
+            indexKeys = loaded;
         }
+        LinkedHashSet<String> keys = indexKeys;
         keys.remove(key);
         keys.add(key);
         while (keys.size() > DISK) {
