@@ -76,8 +76,12 @@ final class XiaobuHook implements Hooker {
         try {
             Object mgr = chain.getThisObject();
             Context ctx = (Context) context.invoke(mgr);
-            if (ctx == null || !Config.xiaobu(ctx)) return original;
-            if (original != null && Boolean.TRUE.equals(validate.invoke(mgr, original))) return original;
+            boolean cfg = ctx != null && Config.xiaobu(ctx);
+            boolean valid = original != null && Boolean.TRUE.equals(validate.invoke(mgr, original));
+            Logs.i("FKMedia", "xiaobu m(): orig=" + (original == null ? "null" : original.getClass().getName())
+                    + " valid=" + valid + " cfg=" + cfg);
+            if (ctx == null || !cfg) return original;
+            if (valid) return original;
             synchronized (XiaobuHook.class) {
                 if (active != this || ticket != selection) return original;
                 Controller next = new Controller(mgr, ctx);
@@ -159,12 +163,51 @@ final class XiaobuHook implements Hooker {
         }
 
         private boolean submit(String cmd) {
+            boolean sent;
             synchronized (XiaobuHook.class) {
-                if (attached != this || !Transport.ctrl(ctx, cmd, Transport.SRC_XIAOBU)) return false;
+                sent = attached == this && Transport.ctrl(ctx, cmd, Transport.SRC_XIAOBU);
             }
-            // A submitted broadcast is not proof playback changed. Native host remains responsible.
-            return true;
+            Logs.i("FKMedia", "xiaobu submit " + cmd + " sent=" + sent);
+            if (sent) replySuccess();
+            return sent;
         }
+    }
+
+    /** 原生成功收尾：n80.e.l(false)=SUCCESS、n80.e.n("好的",true,true)=回复并播报。
+     *  不调用的话小布会一直停在“正在操作”。解析失败时静默跳过，不影响控制。 */
+    private static volatile boolean sHelperResolved;
+    private static volatile Object sHelper;
+    private static volatile Method sSetStatus, sReply;
+
+    private void replySuccess() {
+        try {
+            if (!sHelperResolved) {
+                synchronized (XiaobuHook.class) {
+                    if (!sHelperResolved) {
+                        Class<?> helper = Class.forName("n80.e", false, loader);
+                        Method l = null, n = null;
+                        try { l = method(helper, "l", boolean.class); } catch (Throwable ignored) { }
+                        try { n = method(helper, "n", String.class, boolean.class, boolean.class); } catch (Throwable ignored) { }
+                        Object h = null;
+                        try {
+                            Field f = helper.getDeclaredField("INSTANCE");
+                            f.setAccessible(true);
+                            h = f.get(null);
+                        } catch (Throwable ignored) { }
+                        if (h != null && (l != null || n != null)) {
+                            sHelper = h; sSetStatus = l; sReply = n;
+                        }
+                        sHelperResolved = true;
+                    }
+                }
+            }
+            Object h = sHelper;
+            if (h == null) return;
+            Method l = sSetStatus;
+            if (l != null) l.invoke(h, Boolean.FALSE);
+            Method n = sReply;
+            if (n != null) n.invoke(h, "好的", Boolean.TRUE, Boolean.TRUE);
+        } catch (Throwable t) { Logs.w("FKMedia", "xiaobu reply failed: " + t); }
     }
 
     private static boolean isBoolean(Method m) {

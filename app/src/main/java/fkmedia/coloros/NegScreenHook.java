@@ -268,7 +268,9 @@ final class NegScreenHook {
         }
 
         private synchronized int consume(int tag) {
-            if (tag == 0) return -1; // unsolicited push
+            // system_server 的主动推送（schedulePush）用 tag=-1，旧版用 0 表示“主动推送”：
+            // 两者都按 unsolicited 处理，否则推送全被当成“过期请求”丢掉。
+            if (tag <= 0) return -1; // unsolicited push
             for (int k = 0; k < pending.length; k++) {
                 if (pending[k] == tag) { pending[k] = 0; return k; }
             }
@@ -277,8 +279,16 @@ final class NegScreenHook {
 
         @Override public void onReceive(Context c, Intent i) {
             try {
-                if (i == null || !Transport.ACTION_INFO.equals(i.getAction()) || !Transport.fromSystem(this, context)
-                        || !enabledNow()) return;
+                if (i == null || !Transport.ACTION_INFO.equals(i.getAction())) return;
+                // ColorOS 的 app 进程 receiver 读不到发送方（getSentFromUid()=-1），
+                // 只有拿得到 uid 且不是 system 才拒收；拿不到就按旧版放行。
+                int uid = -1;
+                try { uid = getSentFromUid(); } catch (Throwable ignored) { }
+                if (uid >= 0 && !Transport.fromSystem(this, context)) {
+                    Logs.w(TAG, "neg recv rejected sender uid=" + uid);
+                    return;
+                }
+                if (!enabledNow()) return;
                 int kind = consume(i.getIntExtra(Transport.EXTRA_TAG, 0));
                 long seq = i.getLongExtra(Transport.EXTRA_SEQ, 0);
                 if (kind == -2 || (seq > 0 && seq < sequence)) return;
@@ -307,7 +317,7 @@ final class NegScreenHook {
                 last = frame;
                 dispatch(frame, song, state, true);
                 if (kind != ART) requestMissingArt();
-            } catch (Throwable t) { Logs.d(TAG, "neg info failed: " + t); }
+            } catch (Throwable t) { Logs.w(TAG, "neg info failed: " + t); }
         }
 
         void release() {
@@ -316,10 +326,10 @@ final class NegScreenHook {
 
         private void requestMissingArt() {
             Frame frame = last;
-            if (frame == null || !frame.live || loading || frame.url != null || artAttempts >= 2
+            if (frame == null || !frame.live || loading || frame.url != null || artAttempts >= 3
                     || (frame.cover == null && (frame.title == null || frame.title.isEmpty()))) return;
             long now = SystemClock.elapsedRealtime();
-            if (artAttempts > 0 && now - lastArt < 3000) return;
+            if (artAttempts > 0 && now - lastArt < 1200) return;
             artAttempts++;
             lastArt = now;
             request(ART);

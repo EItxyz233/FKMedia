@@ -61,7 +61,7 @@ final class Transport {
     }
 
     static boolean reqInfo(Context ctx, int tag, boolean wantArt, String origin) {
-        if (ctx == null || !XposedEntry.NEGSCREEN.equals(origin)) return false;
+        if (ctx == null || !SRC_NEGSCREEN.equals(origin)) return false;
         try {
             Intent i = new Intent(ACTION_REQ_INFO);
             i.setPackage("android"); // system process's registered receiver

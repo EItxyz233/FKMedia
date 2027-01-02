@@ -360,10 +360,22 @@ final class SystemHook {
             MediaMetadata m = mc.getMetadata(); PlaybackState ps = mc.getPlaybackState();
             Context cx = systemContext();
             if (cx == null || !Config.negscreen(cx) || ps == null || m == null) return;
-            String key = bound(trackKey(m), 1024) + "|" + ps.getState();
-            if (key.equals(pushedKey)) return;
+            String track = bound(trackKey(m), 1024);
+            String key = track + "|" + ps.getState();
+            if (key.equals(pushedKey)) {
+                // 同一首歌的元数据更新（MeiloX 先给无图元数据、稍后才补 bitmap）：
+                // 不重复推状态，但封面还没编码就立刻补一次，不等负一屏几秒后的重试。
+                boolean missing;
+                synchronized (SystemHook.class) { missing = artBytes == null && track.equals(artKey); }
+                if (missing) {
+                    final long epoch;
+                    synchronized (SystemHook.class) { epoch = generation; }
+                    queueArt(cx, mc, m, track, -1, epoch);
+                }
+                return;
+            }
             pushedKey = key;
-            replyInfo(systemContext(), -1, false);
+            replyInfo(cx, -1, false);
         });
     }
 
@@ -442,6 +454,7 @@ final class SystemHook {
 
     private static void dispatch(Context c, String cmd, String origin) {
         MediaController mc = findController();
+        Logs.i(TAG, "dispatch " + cmd + " origin=" + origin + " mc=" + (mc != null));
         if (mc != null) {
             bind(mc);
             PlaybackState ps = mc.getPlaybackState();
@@ -577,7 +590,7 @@ final class SystemHook {
                     };
                     if (bm.compress(Bitmap.CompressFormat.JPEG, 85, bo) && bo.size() >= 4) bytes = bo.toByteArray();
                 }
-            } catch (Throwable t) { bytes = null; }
+            } catch (Throwable t) { Logs.w(TAG, "art encode failed: " + t); bytes = null; }
             final byte[] result = bytes;
             synchronized (SystemHook.class) {
                 if (!installed || seq != generation || !java.util.Objects.equals(artKey, key)) return;
