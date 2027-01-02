@@ -200,7 +200,8 @@ final class SystemHook {
             Object self = chain.getThisObject(), pkg = chain.getArg(0), key = chain.getArg(1);
             if (self != null) svc = self;
             Context c = systemContext();
-            if (c != null && Transport.PKG.equals(pkg) && key instanceof KeyEvent && playKey((KeyEvent) key)
+            KeyEvent ke = key instanceof KeyEvent ? (KeyEvent) key : null;
+            if (c != null && Transport.PKG.equals(pkg) && ke != null && playKey(ke)
                     && Config.ctrlCenter(c)) {
                 if (((KeyEvent) key).getAction() == KeyEvent.ACTION_UP) {
                     // The host pairs DOWN with UP. Swallow UP only for the enabled target
@@ -486,9 +487,10 @@ final class SystemHook {
     }
 
     private static boolean wakeTarget(Context c, String origin) {
-        if (c == null) return false;
+        if (c == null) { Logs.w(TAG, "wake: no ctx"); return false; }
         long token = Transport.freshToken();
-        if (token == 0L || !Config.markAction(c, token, origin)) return false;
+        if (token == 0L || !Config.markAction(c, token, origin)) { Logs.w(TAG, "wake: markAction failed"); return false; }
+        Logs.i(TAG, "wake " + origin);
         generation = token;
         long id = android.os.Binder.clearCallingIdentity();
         try { c.startForegroundService(wakeIntent(origin, Long.valueOf(token))); return true; }

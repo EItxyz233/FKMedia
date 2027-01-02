@@ -216,10 +216,15 @@ public final class Config {
     /** Writer runs in system_server. One store prevents taking token from another action. */
     static synchronized boolean markAction(Context ctx, long token, String origin) {
         if (ctx == null || token == 0L || origin == null) return false;
+        // 该方法被 system_server 内的 hook 调用（如 startHistoryMediaApp），
+        // 此时线程的调用方身份是 SystemUI 等调用者，没有 WRITE_SECURE_SETTINGS。
+        // 写系统设置前清掉调用身份（与 wakeTarget 里 startForegroundService 同理）。
+        long id = android.os.Binder.clearCallingIdentity();
         try {
             return android.provider.Settings.Secure.putString(ctx.getContentResolver(),
                     SECURE_ACTION, token + "|" + origin);
         } catch (Throwable t) { return false; }
+        finally { android.os.Binder.restoreCallingIdentity(id); }
     }
 
     /** Module GUI only: send the local committed snapshot without exposing Transport. */
@@ -230,8 +235,10 @@ public final class Config {
     /** System_server only: publish the exact owner snapshot given by the module GUI. */
     static boolean publish(Context ctx, String raw) {
         if (ctx == null || parse(raw) == null) return false;
+        long id = android.os.Binder.clearCallingIdentity();
         try {
             return android.provider.Settings.Secure.putString(ctx.getContentResolver(), SECURE_CONFIG, raw);
         } catch (Throwable t) { return false; }
+        finally { android.os.Binder.restoreCallingIdentity(id); }
     }
 }
